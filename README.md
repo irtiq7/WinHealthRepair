@@ -1,0 +1,186 @@
+# WinHealthRepair
+
+**Diagnose first, repair safely.** A free, open-source health check and repair tool for Windows 10 and 11, with a live GPU and power monitor. Use it as a window, from the command line, or as a single PowerShell script you can read end to end.
+
+Most "fix my PC" scripts run `sfc`, `DISM` and `chkdsk /r` back to back and hope for the best. That assumes the problem is corrupted files. Often it isn't.
+
+> **The case that started this project:** a PC was slow and crashing, and the usual repair script made it worse. SFC "repaired corrupt files" and then the PC blue-screened twice in the middle of DISM (`0x3B` with `c0000006`: Windows could not read its own files from disk). The SSD itself was healthy. The real cause was a **faulty SATA cable**: more than 2,000 SMART CRC errors and 10,000 retried disk reads in the event log. `chkdsk /r` would have pushed every sector through that bad link. Software could not fix it; a new cable could.
+
+WinHealthRepair looks at the hardware before it touches anything. It tells you **what** is wrong, **whether software can fix it**, and offers only the repairs that are safe for the state your PC is in.
+
+## What it checks (Diagnose, read-only)
+
+| Area | What it looks at |
+|---|---|
+| **Disk health** | SMART values (reallocated, pending and uncorrectable sectors, CRC/cable errors, wear), Windows' own health status, retried I/O, bad-block, paging and controller errors per disk |
+| **Failing drive vs. bad connection** | Separates "the drive is wearing out" from "data is being corrupted on the cable/port", using CRC counts and whether errors are scattered across the disk or concentrated in one area. It remembers the last readings, so the next run shows whether CRC errors are **still growing** |
+| **Crashes** | Blue screens caused by failed disk reads (`0x7A`, `0x77`, `0xF4`, or any bugcheck with `c0000006`, `c000009c`, `c0000185`, ...), other blue screens, unexpected shutdowns, storage controller resets (event 129) |
+| **File system** | Read-only `chkdsk` of the system drive, the "needs checking" flag, NTFS warnings per drive |
+| **Space** | Free space on every drive, with a warning when the system drive is too full for Windows Update and repairs |
+| **Performance** | 10-second sample of disk response times and CPU use, memory pressure, RAM running below its rated speed, page file location |
+| **Slow placements** | AppData, Temp, Desktop or Documents redirected to a USB drive, page file on USB |
+| **Background load** | Startup programs, "PC optimizer" utilities, several cloud-sync apps at once, third-party Explorer add-ons |
+| **Settings** | TRIM, the weekly drive optimization task, SATA link power saving while resets are happening, hard-disk spin-down |
+| **Power use** | Whether the graphics card drops to its idle power state (NVIDIA: power draw, P-state, clocks), and the screen-off and sleep times. Sleep is reported as a fact, never pushed: whether a PC sleeps is its owner's choice |
+
+Each Diagnose run ends with a summary and a numbered list of next steps, and saves a text report to your Desktop.
+
+## The window
+
+`WinHealthRepair.exe` opens a window with four tabs:
+
+| Tab | What it shows |
+|---|---|
+| **Health check** | Full or quick read-only check, with the coloured results and a button to open the saved report |
+| **Fix** | Clean, Optimize, Repair and Undo, each with a *Preview* button that changes nothing. Questions and safety confirmations appear as dialogs |
+| **Startup** | Every startup program with a tick box; untick and apply. Windows Security cannot be switched off |
+| **GPU and power** | Live power draw, power state, load, temperature, clocks and video memory; 5-minute charts; which programs use the GPU right now; an idle check that tells you whether the card is wasting power; a yearly cost estimate from your hours and electricity price; the PC's screen-off and sleep settings |
+
+The GPU monitor reads NVIDIA cards through `nvidia-smi`, which is installed with the NVIDIA driver. For AMD and Intel graphics it shows load and the programs using the GPU (from Windows' own GPU counters, the same ones Task Manager uses), but not power draw. It runs only while the GPU tab is in use and costs about one short `nvidia-smi` call every 2 seconds.
+
+**When is a graphics card wasting power?** At idle it should sit in its lowest power state (P8 on NVIDIA desktop cards) with the memory clock at minimum. Desktop cards then typically draw about 10-30 W, a little more with several screens. If it stays in P0-P2 or keeps the memory clock at maximum while nothing runs, the usual causes are monitors with different refresh rates or resolutions, *Power management mode: Prefer maximum performance* in the NVIDIA Control Panel, or a program keeping the card awake; the tab lists those programs.
+
+## What it can fix
+
+| Mode | What it does | Reversible |
+|---|---|---|
+| **Clean** | Empties well-known cache folders (browser caches, GPU shader caches, app updater downloads, pip/npm/NuGet caches, Windows Update downloads, temp files older than 2 days). Shows the full list with sizes first. Skips the cache of any app that is open. Crash dumps only on request. | Caches rebuild themselves |
+| **Optimize** | Sends TRIM to SSDs, turns TRIM and the weekly optimization task back on if disabled, sets SATA link power management to *Active* and stops internal hard disks from spinning down (mains power only). | Yes, with **Undo** |
+| **Startup** | Lists startup programs and switches the ones you pick on or off, exactly the way Task Manager does. Windows Security is always left on. | Yes, with **Undo** or Task Manager |
+| **Repair** | `DISM /RestoreHealth`, then `SFC /scannow`, then a read-only file system check. If errors are found, offers to schedule `chkdsk /f` (not `/r`) for the next restart. **Held back while the system drive is failing or its connection is producing errors**: you have to type a confirmation to go ahead. | n/a |
+| **Undo** | Reverts every setting this tool changed, newest first. | |
+
+### What it never does
+
+- Run `chkdsk /r` or any other full-surface scan
+- Uninstall software (optimizer tools are only reported)
+- Empty the Recycle Bin, or touch documents, settings, browser history or passwords
+- Follow junctions or symbolic links while deleting
+- Restart or shut down your PC
+- Send data anywhere (the only network use is DISM downloading repair files from Windows Update)
+
+## Quick start
+
+### Option 1: the .exe
+
+1. Download from the [Releases](../../releases) page:
+   - `WinHealthRepair.exe`: the window (recommended)
+   - `WinHealthRepair-Console.exe`: the text menu and command-line options
+   - `SHA256SUMS.txt`: checksums of both
+2. Optional but recommended: check the download.
+   ```powershell
+   Get-FileHash .\WinHealthRepair.exe -Algorithm SHA256
+   ```
+   The hash must match the line for that file in `SHA256SUMS.txt`.
+3. Double-click it, approve the administrator prompt, and click **Run full check**.
+
+> The .exe files are the same script wrapped with [PS2EXE](https://github.com/MScholtes/PS2EXE). Some antivirus products flag PS2EXE builds on principle. If yours does, use the script instead; it is the exact same code, and you can read every line of it.
+
+### Option 2: the PowerShell script
+
+```powershell
+# In the folder where you saved it:
+Unblock-File .\WinHealthRepair.ps1
+powershell -ExecutionPolicy Bypass -File .\WinHealthRepair.ps1
+```
+
+It asks for administrator rights by itself.
+
+## Command line
+
+```powershell
+.\WinHealthRepair.ps1                          # text menu (G opens the window)
+.\WinHealthRepair.ps1 -Mode Gui                # the window
+.\WinHealthRepair.ps1 -Mode Diagnose           # full read-only check (about 5 minutes)
+.\WinHealthRepair.ps1 -Mode Diagnose -Quick    # skip the file system check and activity sample
+.\WinHealthRepair.ps1 -Mode Clean -DryRun      # show what would be deleted, delete nothing
+.\WinHealthRepair.ps1 -Mode Clean -IncludeCrashDumps
+.\WinHealthRepair.ps1 -Mode Optimize
+.\WinHealthRepair.ps1 -Mode Startup
+.\WinHealthRepair.ps1 -Mode Repair
+.\WinHealthRepair.ps1 -Mode Undo
+```
+
+`WinHealthRepair-Console.exe` takes the same options, e.g. `WinHealthRepair-Console.exe -Mode Diagnose`. `WinHealthRepair.exe` always opens the window.
+
+| Option | Effect |
+|---|---|
+| `-DryRun` | Clean, Optimize, Startup, Repair and Undo show their plan and change nothing |
+| `-Yes` | Answers ordinary confirmations for scripted use. It does **not** answer the typed safety confirmation for an unhealthy system drive, and does not include crash dumps |
+| `-IncludeCrashDumps` | Clean also removes `MEMORY.DMP`, minidumps and app crash reports |
+| `-Quick` | Faster Diagnose |
+
+## Reading the results
+
+Each finding is marked `OK`, `INFO`, `WARN` or `CRITICAL`.
+
+**Disk verdicts**
+
+| Verdict | Typical evidence | What to do |
+|---|---|---|
+| **Drive failing** | SMART 197 pending or 198 uncorrectable sectors, reallocated sectors growing, bad-block events, SMART failure prediction | Back up now and replace the drive. Avoid full-disk scans until the backup is done |
+| **Connection problem** | SMART 199 CRC errors growing, retried I/O spread all over the disk, controller resets, healthy SMART media values | Replace the SATA cable, use another port, reseat power. For NVMe: reseat and update firmware. For USB: another cable and port, no hub |
+| **Keep an eye on it** | A few reallocated sectors, uncorrectable reads reported, more than 90% of rated wear used | Keep backups current and run Diagnose monthly |
+
+SMART counters only go up, so a single reading cannot tell old damage from new. The tool saves each drive's readings (by serial number) and compares them on the next run: *"CRC errors grew from 2999 to 3099 since 23:37"* means the problem is happening right now.
+
+SMART is read through Windows, which works for most SATA drives. Drives behind USB adapters and many NVMe drives expose less; for those the tool relies on Windows' health status, reliability counters and the event log.
+
+## Files it writes
+
+| Path | Contents |
+|---|---|
+| `%ProgramData%\WinHealthRepair\state.json` | Undo history and SMART readings for comparison |
+| `%ProgramData%\WinHealthRepair\logs\` | One log per run |
+| Your Desktop | `WinHealthRepair-Report-<date>.txt` after each Diagnose |
+
+## Requirements
+
+- Windows 10 or Windows 11 (64-bit)
+- Windows PowerShell 5.1, which is built in
+- Administrator rights
+
+Windows 7 and 8.1 are not supported; they lack the storage cmdlets the disk checks rely on.
+
+The tool works on any Windows display language. It never parses translated text; it reads event fields, exit codes, WMI data and power-setting GUIDs instead.
+
+## Building the .exe files
+
+```powershell
+.\build\Build-Exe.ps1
+```
+
+This installs the `ps2exe` module for the current user if needed and writes to `dist\`:
+
+- `WinHealthRepair.exe`: the window. Built from the same script with the default mode switched to the window and no console.
+- `WinHealthRepair-Console.exe`: the text menu and command line.
+- `SHA256SUMS.txt`
+
+Both are 64-bit, run in a single-threaded apartment (required by the window) and ask for administrator rights.
+
+**Releases:** pushing a tag such as `v1.1.0` runs [`.github/workflows/build.yml`](.github/workflows/build.yml), which lints the code, builds both .exe files on GitHub's servers and attaches them, the checksums and the script to the release. Building in CI from the tagged source lets anyone verify that the .exe files match the code.
+
+## How it is built
+
+One script holds everything. The engine (all checks and fixes) is a script block that the console runs directly. The window runs it again inside background runspaces so it never freezes. Output reaches the window as information records with their colours, and questions travel through a synchronized hashtable that the window answers with dialogs. Only plain data crosses between threads.
+
+## Contributing
+
+Issues and pull requests are welcome. A few rules keep the tool safe:
+
+- **Diagnose stays read-only.** Anything that changes the system goes into a mode that shows its plan, supports `-DryRun` and asks first.
+- **Every setting change is recorded** with `Add-Change` so Undo can revert it.
+- **New cache folders** (in `Get-CacheTargets`) must be folders the owning app rebuilds or re-downloads by itself, never user data. List the app's process names so the folder is skipped while it runs, and test with `-Mode Clean -DryRun`.
+- **No parsing of display text.** Use event properties, exit codes, WMI and GUIDs so the tool works in every Windows language.
+- **Windows PowerShell 5.1 compatible and ASCII-only** source, so it runs on a stock Windows install.
+- **The window must not block.** Long work goes through `Start-EngineTask`; questions from the engine go through `Confirm-Step` / `Confirm-Typed`, which already know how to ask the window.
+- To check the window without clicking through it, run `.\src\WinHealthRepair.ps1 -Mode Gui -SnapshotDir .\snaps`. It runs a quick check and a clean preview, saves a picture of each tab and closes. (The pictures show the computer and user name.)
+- Run `Invoke-ScriptAnalyzer -Path src -Severity Error` before opening a pull request.
+
+## Disclaimer
+
+This tool is provided as is, without warranty. It is designed to be cautious, but no tool can make a failing drive safe. **If your data matters, back it up first.**
+
+## License
+
+[MIT](LICENSE)

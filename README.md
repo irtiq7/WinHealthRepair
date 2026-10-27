@@ -154,11 +154,23 @@ This installs the `ps2exe` module for the current user if needed and writes to `
 
 - `WinHealthRepair.exe`: the window. Built from the same script with the default mode switched to the window and no console.
 - `WinHealthRepair-Console.exe`: the text menu and command line.
+- `WinHealthRepair.ps1`: the script, stamped with the build's version.
 - `SHA256SUMS.txt`
 
-Both are 64-bit, run in a single-threaded apartment (required by the window) and ask for administrator rights.
+Both .exe files are 64-bit, run in a single-threaded apartment (required by the window) and ask for administrator rights. `-Version 1.2.3` sets the version shown in the window, the reports and the file properties.
 
-**Releases:** pushing a tag such as `v1.1.0` runs [`.github/workflows/build.yml`](.github/workflows/build.yml), which lints the code, builds both .exe files on GitHub's servers and attaches them, the checksums and the script to the release. Building in CI from the tagged source lets anyone verify that the .exe files match the code.
+## Releases
+
+Releases are automatic. Every push to `main` that changes `src/`, `build/` or the workflow runs [`.github/workflows/build.yml`](.github/workflows/build.yml) on GitHub's servers:
+
+1. Works out the version: **MAJOR.MINOR** from `$AppVersion` in the script, plus the **number of commits** as the last part (e.g. `1.1.12`). Every release is therefore newer than the one before.
+2. Checks the code with PSScriptAnalyzer.
+3. Builds both .exe files and the stamped script.
+4. Publishes a GitHub release `v1.1.12` with the files, the checksums, the list of commits since the previous release, and a note on which file to download.
+
+To start a new line of versions (for example after a big feature), change `$AppVersion = '1.1.0'` to `'1.2.0'` in the script. Pushes that only change documentation do not create a release. Pull requests are built and checked, but not released.
+
+Building from the tagged source on GitHub lets anyone verify that the .exe files match the code. Note that releases of a private repository are only visible to people with access to it.
 
 ## How it is built
 

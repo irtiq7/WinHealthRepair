@@ -14,6 +14,8 @@
       Clean     removes well-known cache folders only (never documents or settings)
       Optimize  TRIM for SSDs and disk power settings (reversible)
       Startup   turns startup programs on/off the way Task Manager does (reversible)
+      Declutter switches off safe background extras: Store apps in the background, news feed,
+                suggestions, game recording, usage-data tasks, updater services (reversible)
       Repair    DISM /RestoreHealth + SFC /scannow, held back while the system disk is unsafe
       Undo      reverts every setting this tool changed
 
@@ -23,7 +25,7 @@
     -Mode Gui opens a window with the same functions plus a live GPU and power monitor.
 
 .PARAMETER Mode
-    Menu (default), Gui, Diagnose, Clean, Optimize, Startup, Repair or Undo.
+    Menu (default), Gui, Diagnose, Clean, Optimize, Startup, Declutter, Repair or Undo.
 
 .PARAMETER Quick
     Diagnose without the read-only file system check and the 10-second activity sample.
@@ -61,7 +63,7 @@
 #>
 [CmdletBinding()]
 param(
-    [ValidateSet('Menu', 'Gui', 'Diagnose', 'Clean', 'Optimize', 'Startup', 'Repair', 'Undo')]
+    [ValidateSet('Menu', 'Gui', 'Diagnose', 'Clean', 'Optimize', 'Startup', 'Declutter', 'Repair', 'Undo')]
     [string]$Mode = 'Menu',
     [switch]$Quick,
     [switch]$DryRun,
@@ -80,7 +82,7 @@ $EngineSource = {
 
 $ErrorActionPreference = 'Continue'
 $AppName    = 'WinHealthRepair'
-$AppVersion = '1.1.0'
+$AppVersion = '1.2.0'
 $DataDir    = Join-Path $env:ProgramData $AppName
 $LogDir     = Join-Path $DataDir 'logs'
 $StatePath  = Join-Path $DataDir 'state.json'
@@ -101,6 +103,19 @@ $SmartRawMask = @{ 9 = [long]4294967295; 188 = [long]65535; 190 = [long]255; 194
 
 # Reported for information only - this tool never uninstalls software
 $OptimizerPattern = 'Advanced SystemCare|CCleaner|Glary Utilities|Wise Care 365|Ashampoo WinOptimizer|Auslogics BoostSpeed|AVG TuneUp|Avast Cleanup|Restoro|Reimage Repair|Driver Booster|Driver Easy'
+
+# Declutter never offers these: security software, hardware helpers and drivers
+$DeclutterSecurity = 'antivirus|anti-virus|defender|security|malware|firewall|endpoint|threat|sentinel|crowdstrike|sophos|eset|kaspersky|norton|symantec|mcafee|bitdefender|avast|webroot|trend micro|vpn'
+$DeclutterHardware = 'nvidia|advanced micro devices|\bamd\b|intel|realtek|displaylink|audio|sound|bluetooth|synaptics|logitech|corsair|razer|wacom|printer|scanner|touch|graphics|display|driver|chipset|raid|storage'
+
+# Microsoft usage-data and compatibility tasks that Declutter can switch off
+$DeclutterTasks = '\Microsoft\Windows\Application Experience\Microsoft Compatibility Appraiser',
+                  '\Microsoft\Windows\Application Experience\ProgramDataUpdater',
+                  '\Microsoft\Windows\Customer Experience Improvement Program\Consolidator',
+                  '\Microsoft\Windows\Customer Experience Improvement Program\UsbCeip',
+                  '\Microsoft\Windows\Autochk\Proxy',
+                  '\Microsoft\Windows\Feedback\Siuf\DmClient',
+                  '\Microsoft\Windows\Feedback\Siuf\DmClientOnScenarioDownload'
 
 $SyncApps = [ordered]@{ OneDrive = 'OneDrive'; Dropbox = 'Dropbox'; GoogleDriveFS = 'Google Drive'; iCloudDrive = 'iCloud Drive'; MEGAsync = 'MEGA'; pCloud = 'pCloud'; Box = 'Box' }
 
@@ -920,6 +935,233 @@ function Get-CleanPlan($User) {
 
 #endregion
 
+#region Declutter
+
+function Get-RegValue([string]$Path, [string]$Name) {
+    $key = Get-Item -LiteralPath $Path -ErrorAction SilentlyContinue
+    if ($key) { return $key.GetValue($Name, $null) }
+    $null
+}
+
+function Get-ServiceStart([string]$Name) {
+    # Start type as sc.exe spells it; read from the registry because Get-Service in 5.1 cannot see delayed starts
+    $key = "HKLM:\SYSTEM\CurrentControlSet\Services\$Name"
+    $start = Get-RegValue $key 'Start'
+    if ($null -eq $start) { return '' }
+    switch ([int]$start) {
+        0 { 'boot' }
+        1 { 'system' }
+        2 { if ((Get-RegValue $key 'DelayedAutostart') -eq 1) { 'delayed-auto' } else { 'auto' } }
+        3 { 'demand' }
+        4 { 'disabled' }
+        default { '' }
+    }
+}
+
+function Get-ServiceExe([string]$PathName) {
+    if ($PathName -match '^\s*"([^"]+)"') { return $Matches[1] }
+    if ($PathName -match '^\s*(.+?\.exe)\b') { return $Matches[1] }
+    $PathName.Trim()
+}
+
+function Get-TaskByPath([string]$FullPath) {
+    $i = $FullPath.LastIndexOf('\')
+    Get-ScheduledTask -TaskPath $FullPath.Substring(0, $i + 1) -TaskName $FullPath.Substring($i + 1) -ErrorAction SilentlyContinue
+}
+
+function Test-OrgManaged {
+    # Intune / MDM-managed PCs: the organisation may rely on telemetry, so those items stay locked
+    if (Get-Service IntuneManagementExtension -ErrorAction SilentlyContinue) { return $true }
+    foreach ($k in @(Get-ChildItem 'HKLM:\SOFTWARE\Microsoft\Enrollments' -ErrorAction SilentlyContinue)) {
+        if ($k.GetValue('ProviderID') -eq 'MS DM Server') { return $true }
+    }
+    $false
+}
+
+function Get-BackgroundSummary {
+    # Programs running without a window: services, tray apps and helpers
+    $procs = @(Get-Process | Where-Object { $_.Id -gt 4 -and $_.MainWindowHandle -eq 0 })
+    $top = $procs | Group-Object ProcessName | ForEach-Object {
+        [pscustomobject]@{ Name = $_.Name; Bytes = [long]($_.Group | Measure-Object WorkingSet64 -Sum).Sum; Company = "$(($_.Group | Select-Object -First 1).Company)" }
+    } | Sort-Object Bytes -Descending | Select-Object -First 8
+    [pscustomobject]@{ Count = $procs.Count; Bytes = [long]($procs | Measure-Object WorkingSet64 -Sum).Sum; Top = @($top) }
+}
+
+function Get-DeclutterItems($User) {
+    # Only things that are safe to switch off. Each item says what it does and what you give up.
+    $items = New-Object System.Collections.Generic.List[object]
+    $win10 = [Environment]::OSVersion.Version.Build -lt 22000
+    $managed = Test-OrgManaged
+    $managedNote = 'This PC is managed by an organisation (Intune), which may rely on it.'
+
+    $addRegistry = {
+        param([string]$Id, [string]$Title, [string]$Detail, [string]$Lose, [object[]]$Values)
+        $on = $false
+        $targets = foreach ($v in $Values) {
+            $path = "HKLM:\$($v[1])"
+            if ($v[0] -eq 'User') { $path = "$($User.Hive)\$($v[1])" }
+            if ((Get-RegValue $path $v[2]) -ne $v[3]) { $on = $true }
+            [pscustomobject]@{ Path = $path; Name = $v[2]; Off = [int]$v[3] }
+        }
+        $items.Add([pscustomobject]@{ Id = $Id; Group = 'Windows'; Kind = 'Registry'; Title = $Title; Detail = $Detail; Lose = $Lose; On = $on; Suggested = $true; Protected = ''; Targets = @($targets) })
+    }
+    $addService = {
+        param([string]$Name, [string]$Title, [string]$Detail, [string]$Lose, [string]$OffStart, [string]$Protected = '', [bool]$Suggested = $true, [string]$Group = 'Windows')
+        $start = Get-ServiceStart $Name
+        if (-not $start) { return }
+        $on = ($start -eq 'auto' -or $start -eq 'delayed-auto') -or ($OffStart -eq 'disabled' -and $start -eq 'demand')
+        $items.Add([pscustomobject]@{ Id = "svc:$Name"; Group = $Group; Kind = 'Service'; Title = $Title; Detail = $Detail; Lose = $Lose; On = $on; Suggested = $Suggested; Protected = $Protected; Targets = @([pscustomobject]@{ Name = $Name; Off = $OffStart }) })
+    }
+
+    if ($win10) {
+        & $addRegistry 'BackgroundApps' 'Store apps running in the background' `
+            'Lets Microsoft Store apps such as Mail, Weather, Xbox and Your Phone run and refresh while they are closed.' `
+            'Their live tiles and notifications only refresh while the app is open.' `
+            @(@('User', 'Software\Microsoft\Windows\CurrentVersion\BackgroundAccessApplications', 'GlobalUserDisabled', 1),
+              @('User', 'Software\Microsoft\Windows\CurrentVersion\Search', 'BackgroundAppGlobalToggle', 0))
+        & $addRegistry 'NewsFeed' 'News and interests on the taskbar' `
+            'The weather and news button on the taskbar keeps a hidden web view running and downloads news all day.' `
+            'The weather and news button, for all users of this PC. Takes effect after signing out.' `
+            @(,@('Machine', 'SOFTWARE\Policies\Microsoft\Windows\Windows Feeds', 'EnableFeeds', 0))
+    }
+    $cdm = 'Software\Microsoft\Windows\CurrentVersion\ContentDeliveryManager'
+    & $addRegistry 'Suggestions' 'Tips, suggestions and automatically installed apps' `
+        'Windows downloads suggested apps and games in the background, and shows tips and Start menu suggestions.' `
+        'Windows tips and suggestions. Apps that are already installed stay.' `
+        @(@('User', $cdm, 'SilentInstalledAppsEnabled', 0), @('User', $cdm, 'SystemPaneSuggestionsEnabled', 0), @('User', $cdm, 'SoftLandingEnabled', 0),
+          @('User', $cdm, 'SubscribedContent-338388Enabled', 0), @('User', $cdm, 'SubscribedContent-338389Enabled', 0), @('User', $cdm, 'SubscribedContent-310093Enabled', 0))
+    & $addRegistry 'GameDvr' 'Xbox Game Bar background recording' `
+        'Keeps a recorder ready in the background to capture gameplay, which costs some performance in games.' `
+        'Recording clips with Win+Alt+R and instant replay. The Game Bar itself still opens.' `
+        @(@('User', 'System\GameConfigStore', 'GameDVR_Enabled', 0), @('User', 'Software\Microsoft\Windows\CurrentVersion\GameDVR', 'AppCaptureEnabled', 0))
+
+    $tasks = @(foreach ($t in $DeclutterTasks) {
+        $task = Get-TaskByPath $t
+        if ($task) { [pscustomobject]@{ Path = $task.TaskPath; Name = $task.TaskName; Enabled = ($task.State -ne 'Disabled') } }
+    })
+    if ($tasks.Count) {
+        $prot = ''
+        if ($managed) { $prot = $managedNote }
+        $items.Add([pscustomobject]@{
+            Id = 'UsageTasks'; Group = 'Windows'; Kind = 'Tasks'; Title = 'Usage-data and compatibility tasks'
+            Detail = 'Scheduled tasks that collect app-compatibility and usage data for Microsoft. The Compatibility Appraiser can use a lot of CPU and disk for minutes at a time.'
+            Lose = 'Microsoft receives less usage data. Windows Setup still checks compatibility itself before a big upgrade.'
+            On = (@($tasks | Where-Object { $_.Enabled }).Count -gt 0); Suggested = $true; Protected = $prot; Targets = $tasks
+        })
+    }
+
+    & $addService 'MapsBroker' 'Offline maps updater' 'Downloaded Maps Manager keeps offline maps for the Maps app up to date in the background.' 'Offline maps update only when you open the Maps app.' 'demand'
+    $prot = ''
+    if ($managed) { $prot = $managedNote }
+    & $addService 'DiagTrack' 'Telemetry service' 'Connected User Experiences and Telemetry sends diagnostic and usage data to Microsoft.' 'Microsoft receives less diagnostic data; Windows works the same.' 'disabled' $prot
+
+    # Services from other companies that start with Windows. Windows' own services are never listed.
+    foreach ($svc in @(Get-CimInstance Win32_Service -Filter "StartMode='Auto'" -ErrorAction SilentlyContinue | Sort-Object DisplayName)) {
+        $exe = Get-ServiceExe "$($svc.PathName)"
+        if (-not $exe -or $exe -match '^[A-Za-z]:\\Windows\\') { continue }
+        $company = ''
+        try { $company = "$((Get-Item -LiteralPath $exe -ErrorAction Stop).VersionInfo.CompanyName)".Trim() } catch { }
+        $text = "$($svc.Name) $($svc.DisplayName) $company"
+        $updater = $text -match 'update'
+        if ($company -match 'Microsoft' -and -not $updater) { continue }
+        $prot = ''
+        if ($text -match $DeclutterSecurity) { $prot = 'Security software - leave it running.' }
+        elseif ($text -match $DeclutterHardware) { $prot = 'Needed by hardware or its drivers.' }
+        elseif ($managed -and $text -match 'intune|ccmexec|configuration manager') { $prot = $managedNote }
+        if ($updater) { $lose = 'On manual it still updates through its scheduled task or when you open the app.' }
+        elseif ($text -match 'remote|anydesk|teamviewer|rustdesk|splashtop') { $lose = 'Remote access: on manual nobody can connect to this PC until you start the program yourself.' }
+        else { $lose = 'On manual it starts only when its program asks for it; some programs then lose background features such as sync or licence checks.' }
+        $detail = 'Starts with Windows and runs in the background'
+        if ($company) { $detail += " ($company)" }
+        & $addService $svc.Name $svc.DisplayName "$detail." $lose 'demand' $prot ($updater -and -not $prot) 'Service'
+    }
+    $items
+}
+
+function Set-DeclutterOff($Item) {
+    # Switches one item off and records each change so Undo can restore it exactly
+    $failed = @()
+    switch ($Item.Kind) {
+        'Registry' {
+            foreach ($t in $Item.Targets) {
+                $key = Open-RegKey $t.Path
+                try {
+                    $old = $key.GetValue($t.Name, $null)
+                    $key.SetValue($t.Name, [int]$t.Off, [Microsoft.Win32.RegistryValueKind]::DWord)
+                } finally { $key.Close() }
+                Add-Change @{ Type = 'Registry'; Key = $t.Path; Name = $t.Name; Old = $old }
+            }
+        }
+        'Tasks' {
+            foreach ($t in @($Item.Targets | Where-Object { $_.Enabled })) {
+                try {
+                    Disable-ScheduledTask -TaskPath $t.Path -TaskName $t.Name -ErrorAction Stop | Out-Null
+                    Add-Change @{ Type = 'Task'; TaskPath = $t.Path; TaskName = $t.Name }
+                } catch { $failed += "$($t.Name): $($_.Exception.Message)" }
+            }
+        }
+        'Service' {
+            # Manual, not disabled: the service still starts when a program needs it
+            foreach ($t in $Item.Targets) {
+                $old = Get-ServiceStart $t.Name
+                $r = Invoke-Native (Get-SystemExe 'sc.exe') "config `"$($t.Name)`" start= $($t.Off)"
+                if ($r.ExitCode -ne 0) { $failed += "$($t.Name): sc.exe exit code $($r.ExitCode)"; continue }
+                Add-Change @{ Type = 'Service'; Name = $t.Name; Old = $old }
+            }
+        }
+    }
+    if ($failed.Count) { throw ($failed -join '; ') }
+}
+
+function Invoke-Declutter {
+    Write-Section 'Declutter: things running in the background'
+    $bg = Get-BackgroundSummary
+    Write-Line ('  Right now {0} programs run without a window, using {1} of memory. Largest:' -f $bg.Count, (Format-Size $bg.Bytes))
+    foreach ($p in $bg.Top) { Write-Line ('    {0,-28} {1,9}  {2}' -f (Limit-Text $p.Name 28), (Format-Size $p.Bytes), $p.Company) DarkGray }
+    while ($true) {
+        $items = @(Get-DeclutterItems $script:TargetUser)
+        $group = ''
+        for ($i = 0; $i -lt $items.Count; $i++) {
+            $item = $items[$i]
+            if ($item.Group -ne $group) {
+                $group = $item.Group
+                Write-Line ''
+                if ($group -eq 'Windows') { Write-Line '  Windows extras' White } else { Write-Line '  Services from other companies that start with Windows' White }
+            }
+            $status = 'ON '; $color = 'White'
+            if (-not $item.On) { $status = 'off'; $color = 'DarkGray' }
+            elseif ($item.Protected) { $status = 'lck'; $color = 'DarkGray' }
+            $mark = ' '
+            if ($item.On -and $item.Suggested -and -not $item.Protected) { $mark = '*' }
+            Write-Line ('  {0,3}  [{1}]{2} {3}' -f ($i + 1), $status, $mark, $item.Title) $color
+            $note = "$($item.Detail) You give up: $($item.Lose)"
+            if ($item.Protected -and $item.On) { $note = "Locked: $($item.Protected)" }
+            Write-Line "              $note" DarkGray
+        }
+        Write-Line ''
+        Write-Line '  * = suggested. [lck] = security, hardware or organisation-managed; left alone. Undo turns everything back on.' DarkGray
+        if ($DryRun) { Write-Line '  Dry run: nothing was changed.' Cyan; return }
+        $answer = "$(Read-Host '  Numbers to switch off (e.g. 1,4), S for all suggested, or Enter to finish')".Trim()
+        if (-not $answer) { return }
+        if ($answer -match '^[sS]$') { $chosen = @($items | Where-Object { $_.On -and $_.Suggested -and -not $_.Protected }) }
+        else {
+            $chosen = @(foreach ($n in @($answer -split '[,\s]+' | Where-Object { $_ -match '^\d+$' })) {
+                $idx = [int]$n - 1
+                if ($idx -ge 0 -and $idx -lt $items.Count) { $items[$idx] } else { Write-Line "  $n is not in the list." Yellow }
+            })
+        }
+        foreach ($item in $chosen) {
+            if (-not $item.On) { Write-Line "  $($item.Title) is already off." DarkGray; continue }
+            if ($item.Protected) { Write-Line "  $($item.Title) is locked: $($item.Protected)" Yellow; continue }
+            try { Set-DeclutterOff $item; Write-Line "  $($item.Title) -> off" Green }
+            catch { Write-Line "  $($item.Title): $($_.Exception.Message)" Yellow }
+        }
+        Write-Line '  Most changes take effect after you sign out or restart.' Cyan
+    }
+}
+
+#endregion
+
 #region Diagnose
 
 function Invoke-Diagnose {
@@ -1088,6 +1330,11 @@ function Invoke-Diagnose {
         Add-Finding Info 'Software' "PC 'optimizer' utilities installed: $($optimizers -join ', ')" `
             'They run background services and add Explorer extensions. Windows maintains itself; if you do not rely on them, consider removing them. This tool never uninstalls software.'
     }
+    $extras = @(Get-DeclutterItems $user | Where-Object { $_.On -and $_.Suggested -and -not $_.Protected })
+    if ($extras.Count) {
+        Add-Finding Info 'Background' "$($extras.Count) background extra(s) could be switched off" (($extras | ForEach-Object { $_.Title }) -join ', ') `
+            -Advice 'Use Declutter to switch off the ones you do not need; Undo turns them back on.'
+    }
     $sync = @($SyncApps.Keys | Where-Object { Get-Process -Name $_ -ErrorAction SilentlyContinue } | ForEach-Object { $SyncApps[$_] })
     if ($sync.Count -ge 2) { Add-Finding Info 'Software' "$($sync.Count) cloud sync apps are running: $($sync -join ', ')" 'Each one watches your files and adds overlay icons to Explorer; quit the ones you do not need.' }
 
@@ -1162,7 +1409,7 @@ function Show-Summary {
         for ($i = 0; $i -lt $steps.Count; $i++) { Write-Line ('   {0}. {1}' -f ($i + 1), $steps[$i]) White }
     }
     Write-Line ''
-    Write-Line '  Fixes in this tool: Clean (free space), Optimize (SSD and power), Startup, Repair (DISM + SFC), Undo.' DarkGray
+    Write-Line '  Fixes in this tool: Clean (free space), Optimize (SSD and power), Startup, Declutter (background extras), Repair (DISM + SFC), Undo.' DarkGray
 }
 
 function Write-Report {
@@ -1471,6 +1718,13 @@ function Get-ChangeText($Change) {
         }
         'Trim'       { 'TRIM setting (back to off)' }
         'DefragTask' { 'Weekly drive optimization task (back to disabled)' }
+        'Registry'   {
+            $was = 'Windows default'
+            if ($null -ne $Change.Old) { $was = $Change.Old }
+            "Setting $($Change.Name) (back to $was)"
+        }
+        'Service'    { "Service $($Change.Name) (back to start type $($Change.Old))" }
+        'Task'       { "Scheduled task $($Change.TaskName) (back to enabled)" }
         default      { $Change.Type }
     }
 }
@@ -1505,6 +1759,18 @@ function Invoke-Undo {
                 }
                 'Trim' { [void](Invoke-Native (Get-SystemExe 'fsutil.exe') "behavior set DisableDeleteNotify $($c.Old)") }
                 'DefragTask' { Disable-ScheduledTask -TaskPath '\Microsoft\Windows\Defrag\' -TaskName 'ScheduledDefrag' -ErrorAction Stop | Out-Null }
+                'Registry' {
+                    $key = Open-RegKey $c.Key
+                    try {
+                        if ($null -eq $c.Old) { $key.DeleteValue($c.Name, $false) }
+                        else { $key.SetValue($c.Name, [int]$c.Old, [Microsoft.Win32.RegistryValueKind]::DWord) }
+                    } finally { $key.Close() }
+                }
+                'Service' {
+                    $r = Invoke-Native (Get-SystemExe 'sc.exe') "config `"$($c.Name)`" start= $($c.Old)"
+                    if ($r.ExitCode -ne 0) { throw "sc.exe exit code $($r.ExitCode)" }
+                }
+                'Task' { Enable-ScheduledTask -TaskPath $c.TaskPath -TaskName $c.TaskName -ErrorAction Stop | Out-Null }
             }
             Write-Line "  Reverted: $(Get-ChangeText $c)" Green
         } catch {
@@ -1530,6 +1796,7 @@ function Show-Menu {
         Write-Line '   4  Startup    turn startup programs on or off'
         Write-Line '   5  Repair     repair Windows files (DISM + SFC)'
         Write-Line '   6  Undo       revert changes made by this tool'
+        Write-Line '   7  Declutter  switch off background extras you do not need'
         Write-Line '   G  Window     open the graphical version (with GPU monitor)'
         Write-Line '   Q  Quit'
         $choice = "$(Read-Host '  Choose')".Trim().ToUpper()
@@ -1540,9 +1807,10 @@ function Show-Menu {
             '4' { Invoke-Startup }
             '5' { Invoke-Repair }
             '6' { Invoke-Undo }
+            '7' { Invoke-Declutter }
             'G' { Show-Gui }
             'Q' { return }
-            default { Write-Line '  Please choose 1-6, G or Q.' Yellow }
+            default { Write-Line '  Please choose 1-7, G or Q.' Yellow }
         }
     }
 }
@@ -1747,8 +2015,31 @@ function Show-Gui {
           </Border>
         </DockPanel>
       </TabItem>
+      <TabItem x:Name="TabDeclutter" Header="Declutter" Padding="14,6">
+        <DockPanel>
+          <DockPanel DockPanel.Dock="Top" Margin="0,0,0,10">
+            <StackPanel DockPanel.Dock="Left" Orientation="Horizontal">
+              <Button x:Name="BtnDeclutterApply" Content="Switch off selected" Style="{StaticResource Primary}"/>
+              <Button x:Name="BtnDeclutterSuggested" Content="Select suggested"/>
+              <Button x:Name="BtnDeclutterReload" Content="Reload"/>
+            </StackPanel>
+            <TextBlock Text="Only things that are safe to switch off are listed. Undo on the Fix tab turns them back on." Style="{StaticResource Hint}" VerticalAlignment="Center" Margin="8,0,0,0"/>
+          </DockPanel>
+          <Border DockPanel.Dock="Top" Style="{StaticResource Card}" Margin="0,0,0,10">
+            <StackPanel>
+              <TextBlock x:Name="BgSummary" Text="Programs running in the background" Style="{StaticResource CardTitle}"/>
+              <TextBlock x:Name="BgTop" FontFamily="Consolas" Margin="0,6,0,0" Foreground="#374151"/>
+            </StackPanel>
+          </Border>
+          <Border Style="{StaticResource Card}" Margin="0" Padding="4">
+            <ScrollViewer VerticalScrollBarVisibility="Auto">
+              <StackPanel x:Name="DeclutterList" Margin="8,0,8,8"/>
+            </ScrollViewer>
+          </Border>
+        </DockPanel>
+      </TabItem>
       <TabItem x:Name="TabGpu" Header="GPU and power" Padding="14,6">
-        <ScrollViewer VerticalScrollBarVisibility="Auto">
+        <ScrollViewer x:Name="GpuScroll" VerticalScrollBarVisibility="Auto">
           <StackPanel>
             <TextBlock x:Name="GpuName" Text="Starting the GPU monitor..." FontSize="16" FontWeight="SemiBold" Margin="0,0,0,8"/>
             <UniformGrid Columns="6" Margin="0,0,-10,0">
@@ -1860,6 +2151,7 @@ function Show-Gui {
     $sync = [hashtable]::Synchronized(@{ Prompt = $null; Answer = $null; LastReport = $null; StopMonitor = $false; Gpu = $null; GpuProcs = $null })
     $S = @{
         Task = $null; Monitor = $null; InPrompt = $false; LastGpu = $null; StartupLoaded = $false; StartupRows = @(); Snap = $null; HistMax = 150
+        DeclutterLoaded = $false; DeclutterRows = @(); GpuScrollTop = $false; Redact = @()
         Power = (New-Object System.Collections.Generic.List[double])
         Load = (New-Object System.Collections.Generic.List[double])
         Readings = (New-Object System.Collections.Generic.List[object])
@@ -1867,7 +2159,8 @@ function Show-Gui {
     $brush = New-Object Windows.Media.BrushConverter
     $consoleColors = @{ Green = '#34D399'; Yellow = '#FBBF24'; Red = '#F87171'; Cyan = '#67E8F9'; DarkGray = '#9CA3AF'; Gray = '#D1D5DB'; White = '#F9FAFB' }
     $verdictColors = @{ OK = '#047857'; Warn = '#B45309'; Info = '#1D4ED8'; Critical = '#B91C1C' }
-    $actionButtons = 'BtnDiagnose', 'BtnQuick', 'BtnCleanPreview', 'BtnClean', 'BtnOptPreview', 'BtnOpt', 'BtnRepairCheck', 'BtnRepair', 'BtnUndoShow', 'BtnUndo', 'BtnStartupApply', 'BtnStartupReload'
+    $actionButtons = 'BtnDiagnose', 'BtnQuick', 'BtnCleanPreview', 'BtnClean', 'BtnOptPreview', 'BtnOpt', 'BtnRepairCheck', 'BtnRepair', 'BtnUndoShow', 'BtnUndo',
+                     'BtnStartupApply', 'BtnStartupReload', 'BtnDeclutterApply', 'BtnDeclutterSuggested', 'BtnDeclutterReload'
     $deg = [char]0x00B0
 
     function Reset-Output($Box) {
@@ -1877,7 +2170,14 @@ function Show-Gui {
         $Box.Document.Blocks.Add($para)
     }
 
+    function Hide-Names([string]$Text) {
+        # Screenshots (-SnapshotDir) replace the computer and user name
+        foreach ($pair in $S.Redact) { $Text = [regex]::Replace($Text, [regex]::Escape($pair[0]), $pair[1], 'IgnoreCase') }
+        $Text
+    }
+
     function Add-Output($Box, [string]$Text, $Color) {
+        $Text = Hide-Names $Text
         $hex = $consoleColors["$Color"]
         if (-not $hex) { $hex = $consoleColors['Gray'] }
         $run = New-Object Windows.Documents.Run $Text
@@ -1942,6 +2242,7 @@ function Show-Gui {
         Set-Busy $false "$($t.Title) finished"
         if ($sync.LastReport) { $ui.BtnReport.IsEnabled = $true }
         if ($S.StartupLoaded) { Update-StartupList }
+        if ($S.DeclutterLoaded) { Update-DeclutterList }
     }
 
     function Show-Prompt {
@@ -1980,9 +2281,9 @@ function Show-Gui {
 
             # A TextBlock as content keeps underscores in names from turning into access keys
             $label = New-Object Windows.Controls.TextBlock
-            $label.Text = $e.Name
+            $label.Text = Hide-Names $e.Name
             $label.TextTrimming = 'CharacterEllipsis'
-            $label.ToolTip = $e.Name
+            $label.ToolTip = $label.Text
             $box = New-Object Windows.Controls.CheckBox
             $box.Content = $label
             $box.IsChecked = $e.Enabled
@@ -1993,8 +2294,8 @@ function Show-Gui {
             $scope.Foreground = $brush.ConvertFromString('#6B7280')
             [Windows.Controls.Grid]::SetColumn($scope, 1)
             $cmd = New-Object Windows.Controls.TextBlock
-            $cmd.Text = $e.Command
-            $cmd.ToolTip = $e.Command
+            $cmd.Text = Hide-Names $e.Command
+            $cmd.ToolTip = $cmd.Text
             $cmd.TextTrimming = 'CharacterEllipsis'
             $cmd.Foreground = $brush.ConvertFromString('#9CA3AF')
             [Windows.Controls.Grid]::SetColumn($cmd, 2)
@@ -2005,6 +2306,7 @@ function Show-Gui {
         $S.StartupRows = $rows
         $S.StartupLoaded = $true
     }
+
 
     function Save-StartupChanges {
         $done = @()
@@ -2023,6 +2325,88 @@ function Show-Gui {
             $ui.TxtStatus.Text = "$($done.Count) startup change(s) applied"
             [void][System.Windows.MessageBox]::Show($window, ($done -join "`n"), 'Startup programs', 'OK', 'Information')
         } else { $ui.TxtStatus.Text = 'No startup changes to apply' }
+    }
+
+    function New-TextLine([string]$Text, [string]$Color = '#111827', [string]$Weight = 'Normal') {
+        $t = New-Object Windows.Controls.TextBlock
+        $t.Text = $Text
+        $t.TextWrapping = 'Wrap'
+        $t.Foreground = $brush.ConvertFromString($Color)
+        $t.FontWeight = $Weight
+        $t
+    }
+
+    function Update-DeclutterList {
+        $ui.TxtStatus.Text = 'Reading background programs and settings...'
+        $bg = Get-BackgroundSummary
+        $ui.BgSummary.Text = 'Running without a window right now: {0} programs using {1} of memory' -f $bg.Count, (Format-Size $bg.Bytes)
+        $ui.BgTop.Text = (@($bg.Top | ForEach-Object { '{0,-26} {1,9}  {2}' -f (Limit-Text $_.Name 26), (Format-Size $_.Bytes), (Limit-Text "$($_.Company)" 40) }) -join "`n")
+
+        $ui.DeclutterList.Children.Clear()
+        $rows = @()
+        $group = ''
+        foreach ($item in @(Get-DeclutterItems $script:TargetUser)) {
+            if ($item.Group -ne $group) {
+                $group = $item.Group
+                $title = 'Services from other companies that start with Windows'
+                if ($group -eq 'Windows') { $title = 'Windows extras' }
+                $header = New-TextLine $title '#111827' 'SemiBold'
+                $header.FontSize = 14
+                $header.Margin = New-Object Windows.Thickness 0, 10, 0, 2
+                [void]$ui.DeclutterList.Children.Add($header)
+            }
+            $row = New-Object Windows.Controls.DockPanel
+            $row.Margin = New-Object Windows.Thickness 0, 6, 0, 4
+
+            $status = 'on'
+            $statusColor = '#374151'
+            if (-not $item.On) { $status = 'already off'; $statusColor = '#047857' }
+            elseif ($item.Protected) { $status = "locked: $($item.Protected)"; $statusColor = '#9CA3AF' }
+            elseif ($item.Suggested) { $status = 'on - suggested to switch off'; $statusColor = '#B45309' }
+            $state = New-TextLine $status $statusColor
+            $state.Width = 220
+            $state.Margin = New-Object Windows.Thickness 12, 0, 0, 0
+            [Windows.Controls.DockPanel]::SetDock($state, 'Right')
+
+            $box = New-Object Windows.Controls.CheckBox
+            $box.VerticalAlignment = 'Top'
+            $box.Margin = New-Object Windows.Thickness 0, 2, 8, 0
+            $box.IsEnabled = ($item.On -and -not $item.Protected)
+            [Windows.Controls.DockPanel]::SetDock($box, 'Left')
+
+            $text = New-Object Windows.Controls.StackPanel
+            [void]$text.Children.Add((New-TextLine $item.Title '#111827' 'SemiBold'))
+            [void]$text.Children.Add((New-TextLine "$($item.Detail) You give up: $($item.Lose)" '#6B7280'))
+
+            foreach ($child in $state, $box, $text) { [void]$row.Children.Add($child) }
+            [void]$ui.DeclutterList.Children.Add($row)
+            $rows += [pscustomobject]@{ Item = $item; Box = $box }
+        }
+        $S.DeclutterRows = $rows
+        $S.DeclutterLoaded = $true
+        $ui.TxtStatus.Text = 'Ready'
+    }
+
+    function Select-SuggestedDeclutter {
+        foreach ($r in $S.DeclutterRows) {
+            if ($r.Item.On -and $r.Item.Suggested -and -not $r.Item.Protected) { $r.Box.IsChecked = $true }
+        }
+    }
+
+    function Save-DeclutterChanges {
+        $chosen = @($S.DeclutterRows | Where-Object { $_.Box.IsChecked -and $_.Item.On -and -not $_.Item.Protected })
+        if (-not $chosen.Count) { $ui.TxtStatus.Text = 'Nothing selected - tick the items to switch off'; return }
+        $list = ($chosen | ForEach-Object { '- ' + $_.Item.Title }) -join "`n"
+        $r = [System.Windows.MessageBox]::Show($window, "Switch off these $($chosen.Count) item(s)?`n`n$list`n`nUndo on the Fix tab turns them back on.", 'Declutter', 'YesNo', 'Question')
+        if ("$r" -ne 'Yes') { return }
+        $done = @()
+        foreach ($row in $chosen) {
+            try { Set-DeclutterOff $row.Item; $done += "$($row.Item.Title): off" }
+            catch { $done += "$($row.Item.Title): failed - $($_.Exception.Message)" }
+        }
+        Update-DeclutterList
+        $ui.TxtStatus.Text = "$($done.Count) item(s) processed"
+        [void][System.Windows.MessageBox]::Show($window, (($done -join "`n") + "`n`nMost changes take effect after you sign out or restart."), 'Declutter', 'OK', 'Information')
     }
 
     function Update-PowerSettings {
@@ -2185,15 +2569,25 @@ function Show-Gui {
             0 { $ui.Tabs.SelectedIndex = 0; Start-EngineTask 'Quick health check' 'Invoke-Diagnose' $ui.OutDiag @{ Quick = $true } }
             1 { Save-Snapshot '1-health'; $ui.Tabs.SelectedIndex = 1; Start-EngineTask 'Clean preview' 'Invoke-Clean' $ui.OutFix @{ DryRun = $true } }
             2 { Save-Snapshot '2-fix'; $ui.Tabs.SelectedIndex = 2 }
-            3 { Save-Snapshot '3-startup'; $ui.Tabs.SelectedIndex = 3; $sn.Wait = (Get-Date).AddSeconds(16); $sn.Stage++; return }
-            4 { Save-Snapshot '4-gpu'; $S.Snap = $null; $window.Close(); return }
+            3 { Save-Snapshot '3-startup'; $ui.Tabs.SelectedIndex = 3 }
+            4 { Save-Snapshot '4-declutter'; $ui.Tabs.SelectedIndex = 4; $sn.Wait = (Get-Date).AddSeconds(16); $sn.Stage++; return }
+            5 { $ui.GpuScroll.ScrollToTop(); Save-Snapshot '5-gpu'; $S.Snap = $null; $window.Close(); return }
         }
         $sn.Wait = (Get-Date).AddSeconds(2)
         $sn.Stage++
     }
 
+    if ($SnapshotDir) {
+        $S.Redact = New-Object System.Collections.Generic.List[object]
+        $names = @($env:COMPUTERNAME, (Split-Path $script:TargetUser.Name -Leaf), $env:USERNAME) | Where-Object { $_ -and $_.Length -ge 3 } | Sort-Object -Unique
+        foreach ($n in $names) {
+            $replacement = 'user'
+            if ($n -eq $env:COMPUTERNAME) { $replacement = 'MY-PC' }
+            $S.Redact.Add(@($n, $replacement))
+        }
+    }
     $ui.TxtVersion.Text = "v$AppVersion"
-    $ui.TxtMachine.Text = "$env:COMPUTERNAME  |  $($script:TargetUser.Name)"
+    $ui.TxtMachine.Text = Hide-Names "$env:COMPUTERNAME  |  $($script:TargetUser.Name)"
     Reset-Output $ui.OutDiag
     Add-Output $ui.OutDiag 'Run full check: a read-only look at disks, crashes, file system, space, performance and power (about 5 minutes).' 'Gray'
     Add-Output $ui.OutDiag 'Quick check: the same without the file system scan and the activity sample (under a minute).' 'Gray'
@@ -2215,12 +2609,20 @@ function Show-Gui {
     $ui.BtnUndo.add_Click({ Start-EngineTask 'Undo' 'Invoke-Undo' $ui.OutFix })
     $ui.BtnStartupReload.add_Click({ Update-StartupList })
     $ui.BtnStartupApply.add_Click({ Save-StartupChanges })
+    $ui.BtnDeclutterReload.add_Click({ Update-DeclutterList })
+    $ui.BtnDeclutterSuggested.add_Click({ Select-SuggestedDeclutter })
+    $ui.BtnDeclutterApply.add_Click({ Save-DeclutterChanges })
     $ui.BtnStop.add_Click({
         if ($S.Task) { [void]$S.Task.PS.BeginStop($null, $null); $ui.TxtStatus.Text = 'Stopping...' }
     })
     $ui.Tabs.add_SelectionChanged({
-        if ($ui.Tabs.SelectedItem -eq $ui.TabGpu) { Start-GpuMonitor }
+        if ($ui.Tabs.SelectedItem -eq $ui.TabGpu) {
+            Start-GpuMonitor
+            # Opening the tab focuses its first text box, which scrolls the page; scroll back on the next tick
+            $S.GpuScrollTop = $true
+        }
         elseif ($ui.Tabs.SelectedItem -eq $ui.TabStartup -and -not $S.StartupLoaded) { Update-StartupList }
+        elseif ($ui.Tabs.SelectedItem -eq $ui.TabDeclutter -and -not $S.DeclutterLoaded) { Update-DeclutterList }
     })
 
     $timer = New-Object Windows.Threading.DispatcherTimer
@@ -2235,6 +2637,7 @@ function Show-Gui {
             }
             $g = $sync.Gpu
             if ($g -and -not [object]::ReferenceEquals($g, $S.LastGpu)) { $S.LastGpu = $g; Update-GpuView }
+            if ($S.GpuScrollTop) { $ui.GpuScroll.ScrollToTop(); $S.GpuScrollTop = $false }
             if ($S.Snap) { Step-Snapshot }
         } catch {
             $ui.TxtStatus.Text = "Window error: $($_.Exception.Message)"
@@ -2327,6 +2730,7 @@ try {
         'Clean'    { Invoke-Clean }
         'Optimize' { Invoke-Optimize }
         'Startup'  { Invoke-Startup }
+        'Declutter' { Invoke-Declutter }
         'Repair'   { Invoke-Repair }
         'Undo'     { Invoke-Undo }
     }

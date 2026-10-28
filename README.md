@@ -1,6 +1,8 @@
-# WinHealthRepair
+# <img src="docs/images/icon.png" width="44" align="top" alt=""> WinHealthRepair
 
-**Diagnose first, repair safely.** A free, open-source health check and repair tool for Windows 10 and 11, with a live GPU and power monitor. Use it as a window, from the command line, or as a single PowerShell script you can read end to end.
+**Diagnose first, repair safely.** A free, open-source health check and repair tool for Windows 10 and 11, with background declutter and a live GPU and power monitor. Use it as a window, from the command line, or as a single PowerShell script you can read end to end.
+
+![The health check: disk, crash, space, performance and power findings with numbered next steps](docs/images/health-check.png)
 
 Most "fix my PC" scripts run `sfc`, `DISM` and `chkdsk /r` back to back and hope for the best. That assumes the problem is corrupted files. Often it isn't.
 
@@ -27,14 +29,36 @@ Each Diagnose run ends with a summary and a numbered list of next steps, and sav
 
 ## The window
 
-`WinHealthRepair.exe` opens a window with four tabs:
+`WinHealthRepair.exe` opens a window with five tabs:
 
 | Tab | What it shows |
 |---|---|
 | **Health check** | Full or quick read-only check, with the coloured results and a button to open the saved report |
 | **Fix** | Clean, Optimize, Repair and Undo, each with a *Preview* button that changes nothing. Questions and safety confirmations appear as dialogs |
 | **Startup** | Every startup program with a tick box; untick and apply. Windows Security cannot be switched off |
+| **Declutter** | What runs without a window right now, and the background extras that are safe to switch off, each with what it does and what you give up |
 | **GPU and power** | Live power draw, power state, load, temperature, clocks and video memory; 5-minute charts; which programs use the GPU right now; an idle check that tells you whether the card is wasting power; a yearly cost estimate from your hours and electricity price; the PC's screen-off and sleep settings |
+
+### How to use it
+
+1. **Health check**: click **Run full check** and read the numbered next steps at the bottom. Nothing is changed.
+2. **Fix**: click **Preview** on Clean or Optimize to see exactly what would happen, then the blue button to do it.
+
+   ![Fix tab: Clean, Optimize, Repair and Undo, with a clean preview listing every cache and its size](docs/images/fix.png)
+
+3. **Startup**: untick programs you do not need right after signing in, then **Apply changes**.
+
+   ![Startup tab: every startup program with a tick box](docs/images/startup.png)
+
+4. **Declutter**: click **Select suggested** (or tick items yourself), then **Switch off selected**. Each item says what you give up. Undo on the Fix tab turns everything back on.
+
+   ![Declutter tab: background programs by memory, and Windows extras with what each one does](docs/images/declutter.png)
+
+5. **GPU and power**: leave it open for a minute. The idle check tells you whether the graphics card drops to its low-power state, and which programs keep it busy.
+
+   ![GPU and power tab: live readings, charts, idle check, cost estimate and the programs using the GPU](docs/images/gpu-and-power.png)
+
+The pictures were taken with `-SnapshotDir` (see Contributing), which replaces the computer and user name.
 
 The GPU monitor reads NVIDIA cards through `nvidia-smi`, which is installed with the NVIDIA driver. For AMD and Intel graphics it shows load and the programs using the GPU (from Windows' own GPU counters, the same ones Task Manager uses), but not power draw. It runs only while the GPU tab is in use and costs about one short `nvidia-smi` call every 2 seconds.
 
@@ -47,13 +71,15 @@ The GPU monitor reads NVIDIA cards through `nvidia-smi`, which is installed with
 | **Clean** | Empties well-known cache folders (browser caches, GPU shader caches, app updater downloads, pip/npm/NuGet caches, Windows Update downloads, temp files older than 2 days). Shows the full list with sizes first. Skips the cache of any app that is open. Crash dumps only on request. | Caches rebuild themselves |
 | **Optimize** | Sends TRIM to SSDs, turns TRIM and the weekly optimization task back on if disabled, sets SATA link power management to *Active* and stops internal hard disks from spinning down (mains power only). | Yes, with **Undo** |
 | **Startup** | Lists startup programs and switches the ones you pick on or off, exactly the way Task Manager does. Windows Security is always left on. | Yes, with **Undo** or Task Manager |
+| **Declutter** | Shows what runs without a window, then offers background extras that are safe to switch off: Store apps running in the background and the News and interests feed (Windows 10), tips and automatically installed suggested apps, Xbox Game Bar background recording, usage-data and compatibility tasks, the offline maps updater, the telemetry service, and other companies' updater services that run all the time. Services are set to *manual*, not *disabled*, so they still start when a program needs them. Security software, hardware and driver services, and items an organisation (Intune) may rely on are locked. | Yes, with **Undo** |
 | **Repair** | `DISM /RestoreHealth`, then `SFC /scannow`, then a read-only file system check. If errors are found, offers to schedule `chkdsk /f` (not `/r`) for the next restart. **Held back while the system drive is failing or its connection is producing errors**: you have to type a confirmation to go ahead. | n/a |
 | **Undo** | Reverts every setting this tool changed, newest first. | |
 
 ### What it never does
 
 - Run `chkdsk /r` or any other full-surface scan
-- Uninstall software (optimizer tools are only reported)
+- Uninstall software or Windows apps (optimizer tools are only reported)
+- Switch off Windows Update, Microsoft Defender, Windows Search, security software or hardware drivers
 - Empty the Recycle Bin, or touch documents, settings, browser history or passwords
 - Follow junctions or symbolic links while deleting
 - Restart or shut down your PC
@@ -157,7 +183,7 @@ This installs the `ps2exe` module for the current user if needed and writes to `
 - `WinHealthRepair.ps1`: the script, stamped with the build's version.
 - `SHA256SUMS.txt`
 
-Both .exe files are 64-bit, run in a single-threaded apartment (required by the window) and ask for administrator rights. `-Version 1.2.3` sets the version shown in the window, the reports and the file properties.
+Both .exe files are 64-bit, run in a single-threaded apartment (required by the window) and ask for administrator rights. `-Version 1.2.3` sets the version shown in the window, the reports and the file properties. They use `assets\icon.ico`, which `.\build\New-Icon.ps1` draws (run it again after changing the design).
 
 ## Releases
 
@@ -182,6 +208,7 @@ Issues and pull requests are welcome. A few rules keep the tool safe:
 
 - **Diagnose stays read-only.** Anything that changes the system goes into a mode that shows its plan, supports `-DryRun` and asks first.
 - **Every setting change is recorded** with `Add-Change` so Undo can revert it.
+- **New Declutter items** (in `Get-DeclutterItems`) must be reversible through `Set-DeclutterOff` / Undo, must say what the user gives up, and must never touch updates, security, search or hardware drivers.
 - **New cache folders** (in `Get-CacheTargets`) must be folders the owning app rebuilds or re-downloads by itself, never user data. List the app's process names so the folder is skipped while it runs, and test with `-Mode Clean -DryRun`.
 - **No parsing of display text.** Use event properties, exit codes, WMI and GUIDs so the tool works in every Windows language.
 - **Windows PowerShell 5.1 compatible and ASCII-only** source, so it runs on a stock Windows install.

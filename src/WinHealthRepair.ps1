@@ -16,6 +16,8 @@
       Startup   turns startup programs on/off the way Task Manager does (reversible)
       Declutter switches off safe background extras: Store apps in the background, news feed,
                 suggestions, game recording, usage-data tasks, updater services (reversible)
+      Watch     records the graphics card and display every few seconds, straight to disk, and
+                flags the card dropping out, display crashes and hardware errors
       Repair    DISM /RestoreHealth + SFC /scannow, held back while the system disk is unsafe
       Undo      reverts every setting this tool changed
 
@@ -25,7 +27,13 @@
     -Mode Gui opens a window with the same functions plus a live GPU and power monitor.
 
 .PARAMETER Mode
-    Menu (default), Gui, Diagnose, Clean, Optimize, Startup, Declutter, Repair or Undo.
+    Menu (default), Gui, Diagnose, Clean, Optimize, Startup, Declutter, Watch, Repair or Undo.
+
+.PARAMETER Minutes
+    Watch: stop after this many minutes (default: run until Ctrl+C or until stopped).
+
+.PARAMETER Quiet
+    Watch: print nothing; only write the log and incident files (used for background watching).
 
 .PARAMETER Quick
     Diagnose without the read-only file system check and the 10-second activity sample.
@@ -63,8 +71,10 @@
 #>
 [CmdletBinding()]
 param(
-    [ValidateSet('Menu', 'Gui', 'Diagnose', 'Clean', 'Optimize', 'Startup', 'Declutter', 'Repair', 'Undo')]
+    [ValidateSet('Menu', 'Gui', 'Diagnose', 'Clean', 'Optimize', 'Startup', 'Declutter', 'Watch', 'Repair', 'Undo')]
     [string]$Mode = 'Menu',
+    [int]$Minutes = 0,
+    [switch]$Quiet,
     [switch]$Quick,
     [switch]$DryRun,
     [switch]$IncludeCrashDumps,
@@ -82,7 +92,7 @@ $EngineSource = {
 
 $ErrorActionPreference = 'Continue'
 $AppName    = 'WinHealthRepair'
-$AppVersion = '1.2.0'
+$AppVersion = '1.3.0'
 $DataDir    = Join-Path $env:ProgramData $AppName
 $LogDir     = Join-Path $DataDir 'logs'
 $StatePath  = Join-Path $DataDir 'state.json'
@@ -94,6 +104,15 @@ $PwrAhciLpm  = '0b2d69d7-a2a1-449c-9680-f91c70521c60'   # AHCI Link Power Manage
 $PwrDiskIdle = '6738e2c4-e8a5-4a42-b16a-e040e769756e'   # Turn off hard disk after (seconds)
 $PwrSleepIdle   = '29f6c1db-86da-48c5-9fdb-f2b67b1f44da' # Sleep after (seconds)
 $PwrDisplayIdle = '3c0bc021-c8a8-4e07-a973-6b14cbcb2b7e' # Turn off display after (seconds)
+$PwrSubPcie     = '501a4d13-42af-4429-9fd1-a8218c268e20' # "PCI Express" settings group
+$PwrAspm        = 'ee12f906-d277-404b-b6da-e5fa1a576df5' # Link State Power Management: 0 off, 1 moderate, 2 maximum
+
+# Watch: where it writes, how often, and its optional start-at-sign-in task
+$WatchDir      = Join-Path $DataDir 'watch'
+$WatchSeconds  = 3
+$WatchFields   = 'pstate,power.draw,temperature.gpu,fan.speed,clocks.gr,clocks.mem,utilization.gpu,memory.used,pcie.link.gen.current'
+$WatchTaskPath = '\WinHealthRepair\'
+$WatchTaskName = 'WinHealthRepair Watch'
 
 # nvidia-smi columns, in the order Get-GpuStatus reads them
 $GpuFields = 'index', 'name', 'pstate', 'power.draw', 'power.limit', 'clocks.gr', 'clocks.mem', 'clocks.max.gr', 'clocks.max.mem', 'utilization.gpu', 'temperature.gpu', 'fan.speed', 'memory.used', 'memory.total'
@@ -213,18 +232,23 @@ function Get-SystemExe([string]$Name) {
     $path
 }
 
-function Invoke-Native([string]$FilePath, [string]$Arguments) {
-    # Runs a console program without showing a window (the windowed .exe has no console)
+function Invoke-Native([string]$FilePath, [string]$Arguments, [int]$TimeoutSeconds = 0) {
+    # Runs a console program without showing a window (the windowed .exe has no console).
+    # With a timeout, a program that hangs (e.g. nvidia-smi on a lost GPU) is killed instead of blocking.
     $psi = New-Object Diagnostics.ProcessStartInfo $FilePath, $Arguments
     $psi.UseShellExecute = $false
     $psi.CreateNoWindow = $true
     $psi.RedirectStandardOutput = $true
     $psi.RedirectStandardError = $true
     $p = [Diagnostics.Process]::Start($psi)
+    $stdout = $p.StandardOutput.ReadToEndAsync()
     $stderr = $p.StandardError.ReadToEndAsync()
-    $stdout = $p.StandardOutput.ReadToEnd()
+    if ($TimeoutSeconds -gt 0 -and -not $p.WaitForExit($TimeoutSeconds * 1000)) {
+        try { $p.Kill() } catch { }
+        return [pscustomobject]@{ ExitCode = -1; Output = ''; Error = ''; TimedOut = $true }
+    }
     $p.WaitForExit()
-    [pscustomobject]@{ ExitCode = $p.ExitCode; Output = $stdout; Error = $stderr.Result }
+    [pscustomobject]@{ ExitCode = $p.ExitCode; Output = $stdout.Result; Error = $stderr.Result; TimedOut = $false }
 }
 
 function Test-PendingReboot {
@@ -743,6 +767,171 @@ function Get-GpuIdleVerdict($Readings) {
 
 #endregion
 
+#region Watch
+
+function Test-DiscreteGpu {
+    # An NVIDIA or AMD graphics card on the PCI Express bus
+    [bool](@(Get-CimInstance Win32_VideoController -ErrorAction SilentlyContinue | Where-Object { $_.PNPDeviceID -match '^PCI\\VEN_(10DE|1002)' }).Count)
+}
+
+function New-DurableWriter([string]$Path) {
+    # Every line goes straight to disk (write-through), so it survives a freeze or a forced power-off
+    $fs = New-Object IO.FileStream($Path, [IO.FileMode]::Append, [IO.FileAccess]::Write, [IO.FileShare]::ReadWrite, 4096, [IO.FileOptions]::WriteThrough)
+    [pscustomobject]@{ Stream = $fs; Writer = (New-Object IO.StreamWriter($fs)) }
+}
+
+function Write-Durable($Target, [string]$Line) {
+    $Target.Writer.WriteLine($Line)
+    $Target.Writer.Flush()
+    $Target.Stream.Flush($true)
+}
+
+function Get-WatchIncidents([int]$Days = 30) {
+    $file = Join-Path $WatchDir 'incidents.jsonl'
+    if (-not (Test-Path -LiteralPath $file)) { return }
+    $since = (Get-Date).AddDays(-$Days)
+    foreach ($line in @(Get-Content -LiteralPath $file -ErrorAction SilentlyContinue)) {
+        try {
+            $i = $line | ConvertFrom-Json
+            if ([datetime]$i.Time -gt $since) { $i }
+        } catch { }
+    }
+}
+
+function Get-WatchStatus {
+    $status = [pscustomobject]@{ Running = $false; Pid = 0; Log = ''; Started = ''; AtLogon = $false; Incidents = @() }
+    $pidFile = Join-Path $WatchDir 'watch.pid'
+    $lines = @(Get-Content -LiteralPath $pidFile -ErrorAction SilentlyContinue)
+    if ($lines.Count -ge 3) {
+        $status.Pid = [int]$lines[0]; $status.Log = $lines[1]; $status.Started = $lines[2]
+        $p = Get-Process -Id $status.Pid -ErrorAction SilentlyContinue
+        $status.Running = [bool]($p -and $p.ProcessName -match 'powershell|WinHealthRepair')
+    }
+    $status.AtLogon = [bool](Get-ScheduledTask -TaskPath $WatchTaskPath -TaskName $WatchTaskName -ErrorAction SilentlyContinue)
+    $status.Incidents = @(Get-WatchIncidents)
+    $status
+}
+
+function Get-WatchEvents([datetime]$Since) {
+    # Display and hardware trouble logged since $Since, as incidents
+    $found = @()
+    foreach ($e in @(Get-WinEvent -FilterHashtable @{ LogName = 'Application'; ProviderName = 'Dwminit'; StartTime = $Since } -ErrorAction SilentlyContinue)) {
+        $found += [pscustomobject]@{ Key = "A$($e.RecordId)"; Type = 'DesktopCrash'; Detail = "Windows' desktop (dwm.exe) crashed and was restarted." }
+    }
+    foreach ($e in @(Get-WinEvent -FilterHashtable @{ LogName = 'System'; ProviderName = 'Display'; Id = 4101; StartTime = $Since } -ErrorAction SilentlyContinue)) {
+        $found += [pscustomobject]@{ Key = "S$($e.RecordId)"; Type = 'DriverReset'; Detail = 'The graphics driver stopped responding and was reset.' }
+    }
+    foreach ($e in @(Get-WinEvent -FilterHashtable @{ LogName = 'System'; ProviderName = 'nvlddmkm'; Level = 1, 2, 3; StartTime = $Since } -ErrorAction SilentlyContinue)) {
+        $found += [pscustomobject]@{ Key = "S$($e.RecordId)"; Type = 'GpuDriverError'; Detail = "NVIDIA driver error (event $($e.Id))." }
+    }
+    foreach ($e in @(Get-WinEvent -FilterHashtable @{ LogName = 'System'; ProviderName = 'Microsoft-Windows-WHEA-Logger'; StartTime = $Since } -ErrorAction SilentlyContinue)) {
+        $found += [pscustomobject]@{ Key = "S$($e.RecordId)"; Type = 'HardwareError'; Detail = "Hardware error reported (WHEA event $($e.Id))." }
+    }
+    $found
+}
+
+function Invoke-Watch {
+    # Records the graphics card, CPU and memory every few seconds. Each line goes straight to disk,
+    # so the last seconds before a freeze or forced power-off survive. Flags incidents: the graphics
+    # card disappearing or coming back, desktop and driver crashes, hardware errors, overheating.
+    New-Item -ItemType Directory -Path $WatchDir -Force | Out-Null
+    $logPath = Join-Path $WatchDir ('watch-{0:yyyyMMdd-HHmmss}.csv' -f (Get-Date))
+    Set-Content -LiteralPath (Join-Path $WatchDir 'watch.pid') -Value @($PID, $logPath, (Get-Date).ToString('s'))
+    Get-ChildItem -LiteralPath $WatchDir -Filter 'watch-*.csv' | Sort-Object LastWriteTime -Descending | Select-Object -Skip 10 | Remove-Item -Force -ErrorAction SilentlyContinue
+
+    $log = New-DurableWriter $logPath
+    $incidents = New-DurableWriter (Join-Path $WatchDir 'incidents.jsonl')
+    Write-Durable $log 'time,gpu_state,power_w,temp_c,fan_pct,core_mhz,mem_mhz,gpu_load,vram_mb,pcie_gen,cpu_pct,ram_free_gb,dwm_mb,top_gpu'
+    $recent = New-Object System.Collections.Generic.Queue[string]
+    $culture = [Globalization.CultureInfo]::InvariantCulture
+    $smi = Get-NvidiaSmi
+    $sawGpu = $false
+    $gpuLost = $false
+    $seen = @{}
+    $lastOfType = @{}
+    $eventsSince = Get-Date
+    $engines = Get-GpuEngineSnapshot
+    $tick = 0
+    $dwm = ''
+    $top = ''
+    $end = [datetime]::MaxValue
+    if ($Minutes -gt 0) { $end = (Get-Date).AddMinutes($Minutes) }
+
+    $say = { param([string]$Text, [string]$Color = 'Gray') if (-not $Quiet) { Write-Line $Text $Color } }
+    $incident = {
+        param([string]$Type, [string]$Detail)
+        # A storm of the same incident is recorded once per 5 minutes
+        if ($lastOfType.ContainsKey($Type) -and ((Get-Date) - $lastOfType[$Type]).TotalMinutes -lt 5) { return }
+        $lastOfType[$Type] = Get-Date
+        $entry = [pscustomobject]@{ Time = (Get-Date).ToString('s'); Type = $Type; Detail = $Detail; Log = $logPath; Before = @($recent.ToArray()) }
+        Write-Durable $incidents ($entry | ConvertTo-Json -Compress -Depth 3)
+        Write-Log "Watch incident: $Type - $Detail"
+        & $say ('  {0}  INCIDENT: {1}' -f (Get-Date -Format 'HH:mm:ss'), $Detail) 'Red'
+    }
+
+    & $say "Watching the graphics card and display every $WatchSeconds seconds." Cyan
+    & $say "Log: $logPath" DarkGray
+    if (-not $smi) { & $say 'No NVIDIA card found: recording CPU, memory, GPU load and display crashes only.' DarkGray }
+    if ($Minutes -le 0) { & $say 'Press Ctrl+C to stop.' DarkGray }
+    try {
+        while ((Get-Date) -lt $end) {
+            $gpu = 'n/a,,,,,,,,'
+            if ($smi) {
+                $r = Invoke-Native $smi "--query-gpu=$WatchFields --format=csv,noheader,nounits" -TimeoutSeconds 10
+                $first = @("$($r.Output)" -split "`r?`n" | Where-Object { $_.Trim() }) | Select-Object -First 1
+                if (-not $r.TimedOut -and $r.ExitCode -eq 0 -and $first -and $first -notmatch 'No devices|lost|Unable') {
+                    $gpu = $first -replace '\s', ''
+                    if ($gpuLost) { & $incident 'GpuBack' 'The graphics card is answering again.' }
+                    $sawGpu = $true
+                    $gpuLost = $false
+                    $temp = ConvertTo-Number (($gpu -split ',')[2])
+                    if ($temp -ge 85) { & $incident 'GpuHot' "The graphics card reached $temp C." }
+                } else {
+                    $gpu = 'LOST,,,,,,,,'
+                    if ($sawGpu -and -not $gpuLost) {
+                        $gpuLost = $true
+                        $why = (("$($r.Output) $($r.Error)" -replace '\s+', ' ').Trim())
+                        if ($r.TimedOut) { $why = 'nvidia-smi did not answer within 10 seconds' }
+                        & $incident 'GpuLost' "The graphics card stopped answering ($(Limit-Text $why 150)). Screens on it go black; usually only a restart brings it back."
+                    }
+                }
+            }
+            $cpu = (Get-CimInstance Win32_PerfFormattedData_PerfOS_Processor -Filter "Name='_Total'" -ErrorAction SilentlyContinue).PercentProcessorTime
+            $free = (Get-CimInstance Win32_OperatingSystem -ErrorAction SilentlyContinue).FreePhysicalMemory / 1MB
+            if ($tick % 5 -eq 0) {
+                $dwm = [math]::Round((Get-Process dwm -ErrorAction SilentlyContinue | Measure-Object PrivateMemorySize64 -Sum).Sum / 1MB)
+                $now = Get-GpuEngineSnapshot
+                $usage = Get-GpuProcessUsage $engines $now
+                $engines = $now
+                $top = (@($usage.Processes | Select-Object -First 3 | ForEach-Object { [string]::Format($culture, '{0}:{1:N0}%{2}', $_.Name, $_.Percent, $_.Engine) }) -join ' ')
+            }
+            $line = [string]::Format($culture, '{0:HH:mm:ss},{1},{2},{3:N1},{4},{5}', (Get-Date), $gpu, $cpu, $free, $dwm, $top)
+            Write-Durable $log $line
+            $recent.Enqueue($line)
+            while ($recent.Count -gt 10) { [void]$recent.Dequeue() }
+
+            if ($tick % 5 -eq 2) {
+                foreach ($e in @(Get-WatchEvents $eventsSince)) {
+                    if ($seen.ContainsKey($e.Key)) { continue }
+                    $seen[$e.Key] = $true
+                    & $incident $e.Type $e.Detail
+                }
+            }
+            if ($tick % 10 -eq 0) {
+                $c = $line -split ','
+                & $say ('  {0}  GPU {1} {2} W {3} C fan {4}%  |  CPU {5}%  |  free RAM {6} GB' -f $c[0], $c[1], $c[2], $c[3], $c[4], $c[10], $c[11])
+            }
+            $tick++
+            Start-Sleep -Seconds $WatchSeconds
+        }
+    } finally {
+        $log.Writer.Close()
+        $incidents.Writer.Close()
+    }
+}
+
+#endregion
+
 #region Startup entries
 
 function New-StartupEntry([string]$Name, [string]$Command, [string]$Scope, [string]$ApprovedKey) {
@@ -1238,6 +1427,32 @@ function Invoke-Diagnose {
     }
     if (-not ($events.Resets -or $events.Bugchecks.Count -or $events.Unexpected -or $events.Ntfs.Count)) { Add-Finding OK 'Disk' 'No storage resets, crashes or file system warnings' }
 
+    Write-Section 'Graphics and display (last 30 days)'
+    $since30 = (Get-Date).AddDays(-30)
+    $desktopCrashes = @(Get-WinEvent -FilterHashtable @{ LogName = 'Application'; ProviderName = 'Dwminit'; StartTime = $since30 } -ErrorAction SilentlyContinue)
+    $driverResets = @(Get-WinEvent -FilterHashtable @{ LogName = 'System'; ProviderName = 'Display'; Id = 4101; StartTime = $since30 } -ErrorAction SilentlyContinue)
+    $gpuLosses = @(Get-WatchIncidents | Where-Object { $_.Type -eq 'GpuLost' })
+    if ($gpuLosses.Count) {
+        $advice = 'Switch PCI Express link power saving off (Optimize). If it still happens, reseat the card and its power cables, and check the power supply.'
+        $activeScheme = Get-ActiveScheme
+        if ($activeScheme -and (Get-PowerValue $activeScheme $PwrAspm) -eq 0) {
+            $advice = 'PCI Express link power saving is already off, so look at the hardware: reseat the card and its power cables (no adapters or splitters), and test with another power supply.'
+        }
+        Add-Finding Critical 'Display' "The graphics card dropped out $($gpuLosses.Count) time(s) while Watch was recording" `
+            "Latest: $(([datetime]$gpuLosses[-1].Time).ToString('yyyy-MM-dd HH:mm')). The screens on it go black, sound keeps playing and its fans run at full speed; only a restart brings it back." $advice
+    }
+    if ($desktopCrashes.Count) {
+        $days = ($desktopCrashes | Group-Object { $_.TimeCreated.ToString('yyyy-MM-dd') } | ForEach-Object { "$($_.Name) ($($_.Count))" }) -join ', '
+        Add-Finding Warn 'Display' "Windows' desktop (dwm.exe) crashed $($desktopCrashes.Count) time(s)" "On: $days. The screens go black or flicker while sound keeps playing." `
+            'Start Watch so the next black screen is recorded together with what the graphics card was doing.'
+    }
+    if ($driverResets.Count) {
+        Add-Finding Warn 'Display' "The graphics driver stopped responding $($driverResets.Count) time(s)" 'Windows reset the graphics driver (event 4101).' `
+            'Clean-install the graphics driver; if it keeps happening, check the card and its power.'
+    }
+    $displayTrouble = [bool]($gpuLosses.Count -or $desktopCrashes.Count -or $driverResets.Count)
+    if (-not $displayTrouble) { Add-Finding OK 'Display' 'No graphics card dropouts, desktop crashes or driver resets recorded' }
+
     Write-Section 'File system and free space'
     foreach ($v in @(Get-Volume -ErrorAction SilentlyContinue | Where-Object { $_.DriveLetter -and $_.DriveType -eq 'Fixed' -and $_.Size -gt 1GB } | Sort-Object DriveLetter)) {
         $pct = $v.SizeRemaining / $v.Size * 100
@@ -1373,6 +1588,20 @@ function Invoke-Diagnose {
             Add-Finding Info 'Power' 'Screens never switch off' 'Monitors typically draw 10-30 W each. Switching them off after 5-15 minutes idle saves power without stopping anything that runs on the PC.'
         }
 
+        # Deep PCI Express link power saving can stop a graphics card waking up on some PCs: it drops out at idle
+        $aspm = Get-PowerValue $scheme $PwrAspm
+        if ($aspm -gt 0 -and (Test-DiscreteGpu)) {
+            $level = 'Moderate'
+            if ($aspm -eq 2) { $level = 'Maximum' }
+            if ($displayTrouble) {
+                Add-Finding Warn 'Power' "PCI Express link power saving is on ($level) and the display has had problems" `
+                    'In deep power saving, the link to the graphics card can fail to wake on some PCs. The card then drops out: black screens, sound still playing, fans at full speed.' `
+                    'Run Optimize to switch PCI Express link power saving off on mains power (costs about 1-2 W).'
+            } else {
+                Add-Finding Info 'Power' "PCI Express link power saving: $level" 'If the screens ever go black while sound keeps playing, switching it off (Optimize) is the first thing to try.'
+            }
+        }
+
         $hasSata = @($disks | Where-Object { $_.Bus -in 'SATA', 'ATA', 'RAID' }).Count -gt 0
         $lpm = Get-PowerValue $scheme $PwrAhciLpm
         if ($hasSata -and $null -ne $lpm -and $lpm -ne 0 -and $events.Resets -gt 0) {
@@ -1409,7 +1638,7 @@ function Show-Summary {
         for ($i = 0; $i -lt $steps.Count; $i++) { Write-Line ('   {0}. {1}' -f ($i + 1), $steps[$i]) White }
     }
     Write-Line ''
-    Write-Line '  Fixes in this tool: Clean (free space), Optimize (SSD and power), Startup, Declutter (background extras), Repair (DISM + SFC), Undo.' DarkGray
+    Write-Line '  Fixes in this tool: Clean (free space), Optimize (SSD, PCIe and power), Startup, Declutter (background extras), Repair (DISM + SFC), Undo. Watch records black screens.' DarkGray
 }
 
 function Write-Report {
@@ -1554,12 +1783,16 @@ function Invoke-Optimize {
         $hasSata = @($physical | Where-Object { "$($_.BusType)" -in 'SATA', 'ATA', 'RAID' }).Count -gt 0
         $lpm = Get-PowerValue $scheme $PwrAhciLpm
         if ($hasSata -and $null -ne $lpm -and $lpm -ne 0) {
-            $actions.Add([pscustomobject]@{ Type = 'Power'; Setting = $PwrAhciLpm; Old = $lpm; New = 0; Text = 'SATA link power management -> Active on mains power (avoids link wake-up delays and resets)' })
+            $actions.Add([pscustomobject]@{ Type = 'Power'; Sub = $PwrSubDisk; Setting = $PwrAhciLpm; Old = $lpm; New = 0; Text = 'SATA link power management -> Active on mains power (avoids link wake-up delays and resets)' })
         }
         $hasHdd = @($physical | Where-Object { "$($_.MediaType)" -eq 'HDD' -and "$($_.BusType)" -ne 'USB' }).Count -gt 0
         $idle = Get-PowerValue $scheme $PwrDiskIdle
         if ($hasHdd -and $null -ne $idle -and $idle -ne 0) {
-            $actions.Add([pscustomobject]@{ Type = 'Power'; Setting = $PwrDiskIdle; Old = $idle; New = 0; Text = "Internal hard disks -> never spin down on mains power (now after $([int]($idle / 60)) min)" })
+            $actions.Add([pscustomobject]@{ Type = 'Power'; Sub = $PwrSubDisk; Setting = $PwrDiskIdle; Old = $idle; New = 0; Text = "Internal hard disks -> never spin down on mains power (now after $([int]($idle / 60)) min)" })
+        }
+        $aspm = Get-PowerValue $scheme $PwrAspm
+        if ($null -ne $aspm -and $aspm -ne 0 -and (Test-DiscreteGpu)) {
+            $actions.Add([pscustomobject]@{ Type = 'Power'; Sub = $PwrSubPcie; Setting = $PwrAspm; Old = $aspm; New = 0; Text = 'PCI Express link power saving -> Off on mains power (keeps the graphics card from dropping out when idle; about 1-2 W)' })
         }
     }
 
@@ -1584,10 +1817,10 @@ function Invoke-Optimize {
                     Add-Change @{ Type = 'DefragTask'; Old = 'Disabled' }
                 }
                 'Power' {
-                    $r = Invoke-Native $powercfg "-setacvalueindex $scheme $PwrSubDisk $($a.Setting) $($a.New)"
+                    $r = Invoke-Native $powercfg "-setacvalueindex $scheme $($a.Sub) $($a.Setting) $($a.New)"
                     if ($r.ExitCode -ne 0) { throw "powercfg exit code $($r.ExitCode)" }
                     [void](Invoke-Native $powercfg "-setactive $scheme")
-                    Add-Change @{ Type = 'Power'; Scheme = $scheme; Setting = $a.Setting; Old = $a.Old }
+                    Add-Change @{ Type = 'Power'; Scheme = $scheme; Sub = $a.Sub; Setting = $a.Setting; Old = $a.Old }
                 }
             }
             Write-Line '    done' Green
@@ -1714,8 +1947,10 @@ function Get-ChangeText($Change) {
         'Startup'    { "Startup program '$($Change.Name)' on/off state" }
         'Power'      {
             if ($Change.Setting -eq $PwrAhciLpm) { "SATA link power management (back to mode $($Change.Old))" }
+            elseif ($Change.Setting -eq $PwrAspm) { "PCI Express link power saving (back to mode $($Change.Old))" }
             else { "Hard disk spin-down on mains power (back to $([int]($Change.Old / 60)) min)" }
         }
+        'WatchTask'  { 'Watch starting with Windows (removed)' }
         'Trim'       { 'TRIM setting (back to off)' }
         'DefragTask' { 'Weekly drive optimization task (back to disabled)' }
         'Registry'   {
@@ -1752,7 +1987,10 @@ function Invoke-Undo {
                     } finally { $key.Close() }
                 }
                 'Power' {
-                    $r = Invoke-Native $powercfg "-setacvalueindex $($c.Scheme) $PwrSubDisk $($c.Setting) $($c.Old)"
+                    # Changes recorded before version 1.3 have no group: they were all hard disk settings
+                    $sub = $PwrSubDisk
+                    if ($c.PSObject.Properties['Sub'] -and $c.Sub) { $sub = $c.Sub }
+                    $r = Invoke-Native $powercfg "-setacvalueindex $($c.Scheme) $sub $($c.Setting) $($c.Old)"
                     if ($r.ExitCode -ne 0) { throw "powercfg exit code $($r.ExitCode)" }
                     $active = Get-ActiveScheme
                     if ($active) { [void](Invoke-Native $powercfg "-setactive $active") }
@@ -1771,6 +2009,7 @@ function Invoke-Undo {
                     if ($r.ExitCode -ne 0) { throw "sc.exe exit code $($r.ExitCode)" }
                 }
                 'Task' { Enable-ScheduledTask -TaskPath $c.TaskPath -TaskName $c.TaskName -ErrorAction Stop | Out-Null }
+                'WatchTask' { Unregister-ScheduledTask -TaskPath $WatchTaskPath -TaskName $WatchTaskName -Confirm:$false -ErrorAction SilentlyContinue }
             }
             Write-Line "  Reverted: $(Get-ChangeText $c)" Green
         } catch {
@@ -1797,6 +2036,7 @@ function Show-Menu {
         Write-Line '   5  Repair     repair Windows files (DISM + SFC)'
         Write-Line '   6  Undo       revert changes made by this tool'
         Write-Line '   7  Declutter  switch off background extras you do not need'
+        Write-Line '   8  Watch      record the graphics card and display; catch black screens'
         Write-Line '   G  Window     open the graphical version (with GPU monitor)'
         Write-Line '   Q  Quit'
         $choice = "$(Read-Host '  Choose')".Trim().ToUpper()
@@ -1808,9 +2048,10 @@ function Show-Menu {
             '5' { Invoke-Repair }
             '6' { Invoke-Undo }
             '7' { Invoke-Declutter }
+            '8' { try { Invoke-Watch } catch { Write-Line "  Watch stopped: $($_.Exception.Message)" Yellow } }
             'G' { Show-Gui }
             'Q' { return }
-            default { Write-Line '  Please choose 1-7, G or Q.' Yellow }
+            default { Write-Line '  Please choose 1-8, G or Q.' Yellow }
         }
     }
 }
@@ -1847,6 +2088,45 @@ while (-not $GuiSyncIn.StopMonitor) {
     Start-Sleep -Milliseconds 2000
 }
 '@
+
+function Get-WatchLaunch {
+    # How to start this tool silently in Watch mode: the windowed .exe if it is next to us (no console
+    # window), otherwise the console .exe, or Windows PowerShell running this script
+    if ($script:LauncherIsScript) {
+        return [pscustomobject]@{ File = (Join-Path $env:windir 'System32\WindowsPowerShell\v1.0\powershell.exe')
+            Arguments = ('-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File "{0}" -Mode Watch -Quiet' -f $script:LauncherPath) }
+    }
+    $exe = $script:LauncherPath
+    $windowed = Join-Path (Split-Path -Parent $exe) 'WinHealthRepair.exe'
+    if (Test-Path -LiteralPath $windowed) { $exe = $windowed }
+    [pscustomobject]@{ File = $exe; Arguments = '-Mode Watch -Quiet' }
+}
+
+function Start-BackgroundWatch {
+    if ((Get-WatchStatus).Running) { return }
+    $launch = Get-WatchLaunch
+    Start-Process -FilePath $launch.File -ArgumentList $launch.Arguments -WindowStyle Hidden
+}
+
+function Stop-BackgroundWatch {
+    $status = Get-WatchStatus
+    if ($status.Running) { Stop-Process -Id $status.Pid -Force -ErrorAction SilentlyContinue }
+}
+
+function Set-WatchAtLogon([bool]$Enable) {
+    # A scheduled task that starts Watch, hidden and elevated, when this user signs in. Undo removes it.
+    if (-not $Enable) {
+        Unregister-ScheduledTask -TaskPath $WatchTaskPath -TaskName $WatchTaskName -Confirm:$false -ErrorAction SilentlyContinue
+        return
+    }
+    $launch = Get-WatchLaunch
+    $action = New-ScheduledTaskAction -Execute $launch.File -Argument $launch.Arguments
+    $trigger = New-ScheduledTaskTrigger -AtLogOn -User $script:TargetUser.Name
+    $principal = New-ScheduledTaskPrincipal -UserId $script:TargetUser.Name -LogonType Interactive -RunLevel Highest
+    $settings = New-ScheduledTaskSettingsSet -ExecutionTimeLimit ([TimeSpan]::Zero) -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -MultipleInstances IgnoreNew
+    Register-ScheduledTask -TaskPath $WatchTaskPath -TaskName $WatchTaskName -Action $action -Trigger $trigger -Principal $principal -Settings $settings -Force -ErrorAction Stop | Out-Null
+    Add-Change @{ Type = 'WatchTask' }
+}
 
 function Show-Gui {
     Add-Type -AssemblyName PresentationFramework, PresentationCore, WindowsBase, Microsoft.VisualBasic
@@ -2139,6 +2419,36 @@ function Show-Gui {
           </StackPanel>
         </ScrollViewer>
       </TabItem>
+      <TabItem x:Name="TabWatch" Header="Watch" Padding="14,6">
+        <DockPanel>
+          <DockPanel DockPanel.Dock="Top" Margin="0,0,0,10">
+            <StackPanel DockPanel.Dock="Left" Orientation="Horizontal">
+              <Button x:Name="BtnWatchStart" Content="Start watching" Style="{StaticResource Primary}"/>
+              <Button x:Name="BtnWatchStop" Content="Stop"/>
+              <Button x:Name="BtnWatchFolder" Content="Open log folder"/>
+              <CheckBox x:Name="ChkWatchLogon" Content="Start with Windows" VerticalAlignment="Center" Margin="8,0,0,0"/>
+            </StackPanel>
+          </DockPanel>
+          <Border DockPanel.Dock="Top" Style="{StaticResource Card}" Margin="0,0,0,10">
+            <StackPanel>
+              <TextBlock x:Name="WatchState" Text="Not watching" Style="{StaticResource CardTitle}"/>
+              <TextBlock x:Name="WatchInfo" Style="{StaticResource Hint}" Margin="0,4,0,0"/>
+            </StackPanel>
+          </Border>
+          <Border DockPanel.Dock="Top" Style="{StaticResource Card}" Margin="0,0,0,10">
+            <StackPanel>
+              <TextBlock Text="Incidents (last 30 days)" Style="{StaticResource CardTitle}"/>
+              <TextBlock x:Name="WatchIncidents" Style="{StaticResource Hint}" Margin="0,6,0,0"/>
+            </StackPanel>
+          </Border>
+          <Border Style="{StaticResource Card}" Margin="0">
+            <DockPanel>
+              <TextBlock DockPanel.Dock="Top" Text="Latest readings" Style="{StaticResource CardTitle}"/>
+              <TextBlock x:Name="WatchTail" FontFamily="Consolas" FontSize="11" Margin="0,6,0,0" Foreground="#374151"/>
+            </DockPanel>
+          </Border>
+        </DockPanel>
+      </TabItem>
     </TabControl>
   </DockPanel>
 </Window>
@@ -2151,7 +2461,7 @@ function Show-Gui {
     $sync = [hashtable]::Synchronized(@{ Prompt = $null; Answer = $null; LastReport = $null; StopMonitor = $false; Gpu = $null; GpuProcs = $null })
     $S = @{
         Task = $null; Monitor = $null; InPrompt = $false; LastGpu = $null; StartupLoaded = $false; StartupRows = @(); Snap = $null; HistMax = 150
-        DeclutterLoaded = $false; DeclutterRows = @(); GpuScrollTop = $false; Redact = @()
+        DeclutterLoaded = $false; DeclutterRows = @(); GpuScrollTop = $false; Redact = @(); WatchNext = [datetime]::MinValue; WatchSyncing = $false
         Power = (New-Object System.Collections.Generic.List[double])
         Load = (New-Object System.Collections.Generic.List[double])
         Readings = (New-Object System.Collections.Generic.List[object])
@@ -2387,6 +2697,41 @@ function Show-Gui {
         $ui.TxtStatus.Text = 'Ready'
     }
 
+    function Update-WatchView {
+        $status = Get-WatchStatus
+        if ($status.Running) {
+            $ui.WatchState.Text = 'Watching since ' + $status.Started.Replace('T', ' ')
+            $ui.WatchState.Foreground = $brush.ConvertFromString('#047857')
+        } else {
+            $ui.WatchState.Text = 'Not watching'
+            $ui.WatchState.Foreground = $brush.ConvertFromString('#111827')
+        }
+        $ui.WatchInfo.Text = "Records the graphics card, CPU and memory every $WatchSeconds seconds, straight to disk, so the last seconds before a black screen or freeze survive a forced restart. It flags the graphics card dropping out, desktop and driver crashes, hardware errors and overheating. It keeps running when this window is closed; Stop ends it." +
+            "`nLogs: $WatchDir"
+        $ui.BtnWatchStart.IsEnabled = -not $status.Running
+        $ui.BtnWatchStop.IsEnabled = $status.Running
+        $S.WatchSyncing = $true
+        $ui.ChkWatchLogon.IsChecked = $status.AtLogon
+        $S.WatchSyncing = $false
+
+        $list = @($status.Incidents | Select-Object -Last 12)
+        if ($list.Count) {
+            [array]::Reverse($list)
+            $ui.WatchIncidents.Text = (@($list | ForEach-Object { '{0}   {1}' -f ([datetime]$_.Time).ToString('yyyy-MM-dd HH:mm:ss'), $_.Detail }) -join "`n")
+        } else { $ui.WatchIncidents.Text = 'None recorded.' }
+
+        $ui.WatchTail.Text = ''
+        if ($status.Log -and (Test-Path -LiteralPath $status.Log)) {
+            $tail = @(Get-Content -LiteralPath $status.Log -Tail 12 -ErrorAction SilentlyContinue | Where-Object { $_ -notmatch '^time,' })
+            $rows = foreach ($l in $tail) {
+                $c = $l -split ','
+                if ($c.Count -lt 13) { continue }
+                '{0}  GPU {1,-4} {2,6} W {3,5} C fan {4,3}%  load {5,3}%  |  CPU {6,3}%  free RAM {7} GB  dwm {8} MB' -f $c[0], $c[1], $c[2], $c[3], $c[4], $c[7], $c[10], $c[11], $c[12]
+            }
+            $ui.WatchTail.Text = (@($rows) -join "`n")
+        }
+    }
+
     function Select-SuggestedDeclutter {
         foreach ($r in $S.DeclutterRows) {
             if ($r.Item.On -and $r.Item.Suggested -and -not $r.Item.Protected) { $r.Box.IsChecked = $true }
@@ -2571,7 +2916,8 @@ function Show-Gui {
             2 { Save-Snapshot '2-fix'; $ui.Tabs.SelectedIndex = 2 }
             3 { Save-Snapshot '3-startup'; $ui.Tabs.SelectedIndex = 3 }
             4 { Save-Snapshot '4-declutter'; $ui.Tabs.SelectedIndex = 4; $sn.Wait = (Get-Date).AddSeconds(16); $sn.Stage++; return }
-            5 { $ui.GpuScroll.ScrollToTop(); Save-Snapshot '5-gpu'; $S.Snap = $null; $window.Close(); return }
+            5 { $ui.GpuScroll.ScrollToTop(); Save-Snapshot '5-gpu'; $ui.Tabs.SelectedIndex = 5 }
+            6 { Save-Snapshot '6-watch'; $S.Snap = $null; $window.Close(); return }
         }
         $sn.Wait = (Get-Date).AddSeconds(2)
         $sn.Stage++
@@ -2609,6 +2955,23 @@ function Show-Gui {
     $ui.BtnUndo.add_Click({ Start-EngineTask 'Undo' 'Invoke-Undo' $ui.OutFix })
     $ui.BtnStartupReload.add_Click({ Update-StartupList })
     $ui.BtnStartupApply.add_Click({ Save-StartupChanges })
+    $ui.BtnWatchStart.add_Click({
+        try { Start-BackgroundWatch; $ui.TxtStatus.Text = 'Watch started' } catch { $ui.TxtStatus.Text = "Could not start Watch: $($_.Exception.Message)" }
+        $S.WatchNext = (Get-Date).AddSeconds(2)
+    })
+    $ui.BtnWatchStop.add_Click({ Stop-BackgroundWatch; $ui.TxtStatus.Text = 'Watch stopped'; Update-WatchView })
+    $ui.BtnWatchFolder.add_Click({
+        New-Item -ItemType Directory -Path $WatchDir -Force | Out-Null
+        Start-Process -FilePath 'explorer.exe' -ArgumentList "`"$WatchDir`""
+    })
+    $onLogonToggle = {
+        if ($S.WatchSyncing) { return }
+        try { Set-WatchAtLogon ([bool]$ui.ChkWatchLogon.IsChecked) }
+        catch { [void][System.Windows.MessageBox]::Show($window, "Could not change it: $($_.Exception.Message)", 'Watch', 'OK', 'Warning') }
+        Update-WatchView
+    }
+    $ui.ChkWatchLogon.add_Checked($onLogonToggle)
+    $ui.ChkWatchLogon.add_Unchecked($onLogonToggle)
     $ui.BtnDeclutterReload.add_Click({ Update-DeclutterList })
     $ui.BtnDeclutterSuggested.add_Click({ Select-SuggestedDeclutter })
     $ui.BtnDeclutterApply.add_Click({ Save-DeclutterChanges })
@@ -2623,6 +2986,7 @@ function Show-Gui {
         }
         elseif ($ui.Tabs.SelectedItem -eq $ui.TabStartup -and -not $S.StartupLoaded) { Update-StartupList }
         elseif ($ui.Tabs.SelectedItem -eq $ui.TabDeclutter -and -not $S.DeclutterLoaded) { Update-DeclutterList }
+        elseif ($ui.Tabs.SelectedItem -eq $ui.TabWatch) { $S.WatchNext = Get-Date }
     })
 
     $timer = New-Object Windows.Threading.DispatcherTimer
@@ -2638,6 +3002,10 @@ function Show-Gui {
             $g = $sync.Gpu
             if ($g -and -not [object]::ReferenceEquals($g, $S.LastGpu)) { $S.LastGpu = $g; Update-GpuView }
             if ($S.GpuScrollTop) { $ui.GpuScroll.ScrollToTop(); $S.GpuScrollTop = $false }
+            if ($ui.Tabs.SelectedItem -eq $ui.TabWatch -and (Get-Date) -ge $S.WatchNext) {
+                $S.WatchNext = (Get-Date).AddSeconds(3)
+                Update-WatchView
+            }
             if ($S.Snap) { Step-Snapshot }
         } catch {
             $ui.TxtStatus.Text = "Window error: $($_.Exception.Message)"
@@ -2673,7 +3041,8 @@ function Show-Gui {
 
 #region Entry point
 
-if ($GuiBuild -and $Mode -ne 'Gui') {
+# The windowed .exe only opens the window, or watches silently in the background
+if ($GuiBuild -and $Mode -ne 'Gui' -and -not ($Mode -eq 'Watch' -and $Quiet)) {
     Add-Type -AssemblyName PresentationFramework
     [void][System.Windows.MessageBox]::Show('This is the windowed version. For command-line options use WinHealthRepair-Console.exe.', 'WinHealthRepair')
     exit 1
@@ -2691,7 +3060,7 @@ if ($needsAdmin -or $needs64 -or $needsSta) {
         else { $passArgs += "-$k"; $passArgs += "$v" }
     }
     # Keep the new elevated window open so the results can be read
-    if ($needsAdmin -and $Mode -ne 'Menu' -and $Mode -ne 'Gui' -and -not $PauseAtEnd) { $passArgs += '-PauseAtEnd' }
+    if ($needsAdmin -and $Mode -ne 'Menu' -and $Mode -ne 'Gui' -and -not $Quiet -and -not $PauseAtEnd) { $passArgs += '-PauseAtEnd' }
     try {
         if ($PSCommandPath) {
             $ps = Join-Path $env:windir 'System32\WindowsPowerShell\v1.0\powershell.exe'
@@ -2717,9 +3086,14 @@ if ($needsAdmin -or $needs64 -or $needsSta) {
     exit 0
 }
 
+# Where this tool runs from, so the window can start Watch in the background or at sign-in
+$script:LauncherIsScript = [bool]$PSCommandPath
+$script:LauncherPath = $PSCommandPath
+if (-not $script:LauncherIsScript) { $script:LauncherPath = [Diagnostics.Process]::GetCurrentProcess().MainModule.FileName }
+
 try {
     New-Item -ItemType Directory -Path $LogDir -Force | Out-Null
-    if ($Mode -ne 'Gui') { try { $Host.UI.RawUI.WindowTitle = "$AppName $AppVersion" } catch { } }
+    if ($Mode -ne 'Gui' -and -not $Quiet) { try { $Host.UI.RawUI.WindowTitle = "$AppName $AppVersion" } catch { } }
     $script:TargetUser = Get-TargetUser
     $script:AppState = Get-State
     Write-Log "$AppName $AppVersion started: mode $Mode, user $($script:TargetUser.Name)"
@@ -2731,6 +3105,7 @@ try {
         'Optimize' { Invoke-Optimize }
         'Startup'  { Invoke-Startup }
         'Declutter' { Invoke-Declutter }
+        'Watch'    { Invoke-Watch }
         'Repair'   { Invoke-Repair }
         'Undo'     { Invoke-Undo }
     }
@@ -2739,7 +3114,7 @@ try {
     if ($Mode -eq 'Gui') {
         Add-Type -AssemblyName PresentationFramework
         [void][System.Windows.MessageBox]::Show("Unexpected error: $($_.Exception.Message)`n`nLog: $LogPath", 'WinHealthRepair')
-    } else { Write-Line "Unexpected error: $($_.Exception.Message)" Red }
+    } elseif (-not $Quiet) { Write-Line "Unexpected error: $($_.Exception.Message)" Red }
 }
 if ($PauseAtEnd) { [void](Read-Host 'Finished. Press Enter to close') }
 

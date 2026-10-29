@@ -23,13 +23,14 @@ WinHealthRepair looks at the hardware before it touches anything. It tells you *
 | **Slow placements** | AppData, Temp, Desktop or Documents redirected to a USB drive, page file on USB |
 | **Background load** | Startup programs, "PC optimizer" utilities, several cloud-sync apps at once, third-party Explorer add-ons |
 | **Settings** | TRIM, the weekly drive optimization task, SATA link power saving while resets are happening, hard-disk spin-down |
-| **Power use** | Whether the graphics card drops to its idle power state (NVIDIA: power draw, P-state, clocks), and the screen-off and sleep times. Sleep is reported as a fact, never pushed: whether a PC sleeps is its owner's choice |
+| **Graphics and display** | Times the graphics card dropped out (recorded by Watch), Windows desktop (`dwm.exe`) crash storms, graphics driver resets (event 4101) |
+| **Power use** | Whether the graphics card drops to its idle power state (NVIDIA: power draw, P-state, clocks), PCI Express link power saving (a warning when the display has had problems), and the screen-off and sleep times. Sleep is reported as a fact, never pushed: whether a PC sleeps is its owner's choice |
 
 Each Diagnose run ends with a summary and a numbered list of next steps, and saves a text report to your Desktop.
 
 ## The window
 
-`WinHealthRepair.exe` opens a window with five tabs:
+`WinHealthRepair.exe` opens a window with six tabs:
 
 | Tab | What it shows |
 |---|---|
@@ -38,6 +39,7 @@ Each Diagnose run ends with a summary and a numbered list of next steps, and sav
 | **Startup** | Every startup program with a tick box; untick and apply. Windows Security cannot be switched off |
 | **Declutter** | What runs without a window right now, and the background extras that are safe to switch off, each with what it does and what you give up |
 | **GPU and power** | Live power draw, power state, load, temperature, clocks and video memory; 5-minute charts; which programs use the GPU right now; an idle check that tells you whether the card is wasting power; a yearly cost estimate from your hours and electricity price; the PC's screen-off and sleep settings |
+| **Watch** | Starts and stops background recording, optionally at every sign-in, and lists the incidents it caught with the latest readings |
 
 ### How to use it
 
@@ -58,7 +60,20 @@ Each Diagnose run ends with a summary and a numbered list of next steps, and sav
 
    ![GPU and power tab: live readings, charts, idle check, cost estimate and the programs using the GPU](docs/images/gpu-and-power.png)
 
+6. **Watch**: if your screens sometimes go black or the PC freezes, click **Start watching** (and tick **Start with Windows** to catch it after every restart). After the next freeze, open the tab again: the incident list and the log show what the PC was doing in its last seconds.
+
+   ![Watch tab: background recording, the incidents it caught and the latest readings](docs/images/watch.png)
+
 The pictures were taken with `-SnapshotDir` (see Contributing), which replaces the computer and user name.
+
+## Black screens with the sound still playing
+
+If the screens go black while sound keeps playing, Caps Lock still lights up and the graphics card's fans spin up, Windows is still running but the **graphics card has dropped out** (it "fell off the bus"). Windows cannot record why, because the card simply disappears, so the event log shows only a forced restart afterwards.
+
+**Watch** catches it. It asks the card for its state every 3 seconds and writes each answer straight to disk. When the card stops answering, Watch records an incident with the last readings before it happened. The health check then reports it, and Optimize offers the first fix:
+
+1. **PCI Express link power saving off** (Optimize, reversible). In deep power saving, the link to the card can fail to wake on some PCs, so the card drops out while idle.
+2. If it still happens, the cause is physical: reseat the card and its power cables (no adapters or splitters), and test with another power supply. A power supply going bad can also cause SATA link errors and whole-PC freezes, so look at the disk results too.
 
 The GPU monitor reads NVIDIA cards through `nvidia-smi`, which is installed with the NVIDIA driver. For AMD and Intel graphics it shows load and the programs using the GPU (from Windows' own GPU counters, the same ones Task Manager uses), but not power draw. It runs only while the GPU tab is in use and costs about one short `nvidia-smi` call every 2 seconds.
 
@@ -69,7 +84,7 @@ The GPU monitor reads NVIDIA cards through `nvidia-smi`, which is installed with
 | Mode | What it does | Reversible |
 |---|---|---|
 | **Clean** | Empties well-known cache folders (browser caches, GPU shader caches, app updater downloads, pip/npm/NuGet caches, Windows Update downloads, temp files older than 2 days). Shows the full list with sizes first. Skips the cache of any app that is open. Crash dumps only on request. | Caches rebuild themselves |
-| **Optimize** | Sends TRIM to SSDs, turns TRIM and the weekly optimization task back on if disabled, sets SATA link power management to *Active* and stops internal hard disks from spinning down (mains power only). | Yes, with **Undo** |
+| **Optimize** | Sends TRIM to SSDs, turns TRIM and the weekly optimization task back on if disabled, sets SATA link power management to *Active*, stops internal hard disks from spinning down, and switches PCI Express link power saving off when there is a graphics card (all on mains power only). | Yes, with **Undo** |
 | **Startup** | Lists startup programs and switches the ones you pick on or off, exactly the way Task Manager does. Windows Security is always left on. | Yes, with **Undo** or Task Manager |
 | **Declutter** | Shows what runs without a window, then offers background extras that are safe to switch off: Store apps running in the background and the News and interests feed (Windows 10), tips and automatically installed suggested apps, Xbox Game Bar background recording, usage-data and compatibility tasks, the offline maps updater, the telemetry service, and other companies' updater services that run all the time. Services are set to *manual*, not *disabled*, so they still start when a program needs them. Security software, hardware and driver services, and items an organisation (Intune) may rely on are locked. | Yes, with **Undo** |
 | **Repair** | `DISM /RestoreHealth`, then `SFC /scannow`, then a read-only file system check. If errors are found, offers to schedule `chkdsk /f` (not `/r`) for the next restart. **Held back while the system drive is failing or its connection is producing errors**: you have to type a confirmation to go ahead. | n/a |
@@ -125,6 +140,8 @@ It asks for administrator rights by itself.
 .\WinHealthRepair.ps1 -Mode Startup
 .\WinHealthRepair.ps1 -Mode Repair
 .\WinHealthRepair.ps1 -Mode Undo
+.\WinHealthRepair.ps1 -Mode Watch              # record the graphics card and display; Ctrl+C to stop
+.\WinHealthRepair.ps1 -Mode Watch -Minutes 30  # ... for 30 minutes
 ```
 
 `WinHealthRepair-Console.exe` takes the same options, e.g. `WinHealthRepair-Console.exe -Mode Diagnose`. `WinHealthRepair.exe` always opens the window.
@@ -135,6 +152,8 @@ It asks for administrator rights by itself.
 | `-Yes` | Answers ordinary confirmations for scripted use. It does **not** answer the typed safety confirmation for an unhealthy system drive, and does not include crash dumps |
 | `-IncludeCrashDumps` | Clean also removes `MEMORY.DMP`, minidumps and app crash reports |
 | `-Quick` | Faster Diagnose |
+| `-Minutes 30` | Watch: stop after 30 minutes |
+| `-Quiet` | Watch: print nothing, only write the files (how the window and the sign-in task run it) |
 
 ## Reading the results
 
@@ -158,6 +177,7 @@ SMART is read through Windows, which works for most SATA drives. Drives behind U
 |---|---|
 | `%ProgramData%\WinHealthRepair\state.json` | Undo history and SMART readings for comparison |
 | `%ProgramData%\WinHealthRepair\logs\` | One log per run |
+| `%ProgramData%\WinHealthRepair\watch\` | Watch recordings (`watch-*.csv`, the newest 10 are kept) and `incidents.jsonl` |
 | Your Desktop | `WinHealthRepair-Report-<date>.txt` after each Diagnose |
 
 ## Requirements

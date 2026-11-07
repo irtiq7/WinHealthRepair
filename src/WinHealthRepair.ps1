@@ -92,7 +92,7 @@ $EngineSource = {
 
 $ErrorActionPreference = 'Continue'
 $AppName    = 'WinHealthRepair'
-$AppVersion = '1.3.0'
+$AppVersion = '1.4.0'
 $DataDir    = Join-Path $env:ProgramData $AppName
 $LogDir     = Join-Path $DataDir 'logs'
 $StatePath  = Join-Path $DataDir 'state.json'
@@ -910,6 +910,14 @@ function Invoke-Watch {
             $recent.Enqueue($line)
             while ($recent.Count -gt 10) { [void]$recent.Dequeue() }
 
+            # About every 10 minutes: can Windows still start programs?
+            if ($tick % 200 -eq 199) {
+                $launch = Test-ShellLaunch -TimeoutSeconds 10
+                if ($launch.Hung) {
+                    $text = Get-LaunchStuckText $launch
+                    & $incident 'LaunchStuck' (($text.Detail -split "`n")[0] + ' ' + $text.Advice)
+                }
+            }
             if ($tick % 5 -eq 2) {
                 foreach ($e in @(Get-WatchEvents $eventsSince)) {
                     if ($seen.ContainsKey($e.Key)) { continue }
@@ -928,6 +936,142 @@ function Invoke-Watch {
         $log.Writer.Close()
         $incidents.Writer.Close()
     }
+}
+
+#endregion
+
+#region Launch check
+
+# Wait Chain Traversal (the API behind Resource Monitor's "Analyze wait chain"). One string per node:
+# "T|pid|tid|waitMs" for a thread, "O|type|name" for the object it waits on.
+$WaitChainSource = @'
+using System; using System.Collections.Generic; using System.Runtime.InteropServices;
+public static class WhrWaitChain {
+  [DllImport("advapi32.dll", SetLastError = true)] static extern IntPtr OpenThreadWaitChainSession(int flags, IntPtr callback);
+  [DllImport("advapi32.dll", SetLastError = true)] static extern bool GetThreadWaitChain(IntPtr session, IntPtr context, int flags, int threadId, ref int nodeCount, IntPtr nodes, out bool isCycle);
+  [DllImport("advapi32.dll")] static extern void CloseThreadWaitChainSession(IntPtr session);
+  const int NodeSize = 280, MaxNodes = 16;
+  public static string[] Get(int threadId) {
+    var nodes = new List<string>();
+    IntPtr session = OpenThreadWaitChainSession(0, IntPtr.Zero);
+    if (session == IntPtr.Zero) return nodes.ToArray();
+    IntPtr buffer = Marshal.AllocHGlobal(NodeSize * MaxNodes);
+    try {
+      int count = MaxNodes; bool cycle;
+      if (GetThreadWaitChain(session, IntPtr.Zero, 7, threadId, ref count, buffer, out cycle)) {
+        for (int i = 0; i < count; i++) {
+          IntPtr node = IntPtr.Add(buffer, i * NodeSize);
+          int type = Marshal.ReadInt32(node, 0);
+          if (type == 8) nodes.Add("T|" + Marshal.ReadInt32(node, 8) + "|" + Marshal.ReadInt32(node, 12) + "|" + Marshal.ReadInt32(node, 16));
+          else nodes.Add("O|" + type + "|" + Marshal.PtrToStringUni(IntPtr.Add(node, 8)));
+        }
+      }
+    } finally { Marshal.FreeHGlobal(buffer); CloseThreadWaitChainSession(session); }
+    return nodes.ToArray();
+  }
+}
+'@
+
+function Get-WaitOwner($Process) {
+    # Follows the waiting threads of $Process to the first object held by another process
+    if (-not ('WhrWaitChain' -as [type])) { Add-Type -TypeDefinition $WaitChainSource }
+    $kinds = @{ 1 = 'critical section'; 2 = 'window message'; 3 = 'lock (mutex)'; 4 = 'system call (ALPC)'; 5 = 'COM call'; 6 = 'thread'; 7 = 'process'; 9 = 'COM activation'; 11 = 'network socket'; 12 = 'network file' }
+    $Process.Refresh()
+    foreach ($thread in $Process.Threads) {
+        $nodes = @([WhrWaitChain]::Get($thread.Id))
+        for ($i = 0; $i -lt $nodes.Count; $i++) {
+            if ($nodes[$i] -notlike 'O|*') { continue }
+            $object = $nodes[$i] -split '\|', 3
+            $holder = @($nodes | Select-Object -Skip ($i + 1) | Where-Object { $_ -like 'T|*' }) | Select-Object -First 1
+            if (-not $holder) { continue }
+            $holderPid = [int](($holder -split '\|')[1])
+            if ($holderPid -eq 0 -or $holderPid -eq $Process.Id) { continue }
+            $kind = $kinds[[int]$object[1]]
+            if (-not $kind) { $kind = 'object' }
+            return [pscustomobject]@{ Pid = $holderPid; Lock = $object[2]; Kind = $kind }
+        }
+    }
+    $null
+}
+
+function Find-ProcessStarter([int]$ProcessId, [string]$Name, [string]$Path) {
+    # Services, scheduled tasks and startup programs that run this program
+    $found = @()
+    if ($ProcessId -gt 0) {
+        foreach ($svc in @(Get-CimInstance Win32_Service -Filter "ProcessId=$ProcessId" -ErrorAction SilentlyContinue)) { $found += "service '$($svc.DisplayName)'" }
+    }
+    if (-not $Name) { return $found }
+    # The exact program: its full path when known, otherwise its file name as a whole word
+    $pattern = '(^|[\\"\s])' + [regex]::Escape($Name) + '($|["\s])'
+    if ($Path) { $pattern = [regex]::Escape($Path) }
+    foreach ($task in @(Get-ScheduledTask -ErrorAction SilentlyContinue)) {
+        foreach ($action in @($task.Actions)) {
+            $exe = [Environment]::ExpandEnvironmentVariables("$($action.Execute)").Trim('"')
+            if ($exe -and (($Path -and $exe -ieq $Path) -or (Split-Path $exe -Leaf) -ieq $Name)) {
+                $found += "scheduled task '$($task.TaskPath)$($task.TaskName)' ($($task.State))"
+                break
+            }
+        }
+    }
+    if ($script:TargetUser) {
+        foreach ($entry in @(Get-StartupEntries $script:TargetUser)) {
+            if ($entry.Command -match $pattern) { $found += "startup program '$($entry.Name)'" }
+        }
+    }
+    $found | Select-Object -Unique
+}
+
+function Test-ShellLaunch([int]$TimeoutSeconds = 8, [string]$ProbeCode = '') {
+    # Starts cmd.exe through the Windows shell - the way Explorer, file windows and "Run as administrator"
+    # start programs - from a throw-away process. If that hangs, finds out what it waits for and who holds it.
+    # $ProbeCode replaces the launch, for testing the hung path.
+    $ps = Join-Path $env:windir 'System32\WindowsPowerShell\v1.0\powershell.exe'
+    if (-not $ProbeCode) {
+        $ProbeCode = '$si = New-Object Diagnostics.ProcessStartInfo ''{0}'', ''/c exit 0''; $si.UseShellExecute = $true; $si.WindowStyle = ''Hidden''; [Diagnostics.Process]::Start($si).WaitForExit()' -f (Join-Path $env:windir 'System32\cmd.exe')
+    }
+    $psi = New-Object Diagnostics.ProcessStartInfo $ps, ('-NoProfile -NonInteractive -Command "{0}"' -f $ProbeCode)
+    $psi.UseShellExecute = $false
+    $psi.CreateNoWindow = $true
+    $timer = [Diagnostics.Stopwatch]::StartNew()
+    $probe = [Diagnostics.Process]::Start($psi)
+    if ($probe.WaitForExit($TimeoutSeconds * 1000)) {
+        return [pscustomobject]@{ Hung = $false; Seconds = [math]::Round($timer.Elapsed.TotalSeconds, 1) }
+    }
+
+    $result = [pscustomobject]@{ Hung = $true; Seconds = $TimeoutSeconds; OwnerPid = 0; OwnerName = ''; OwnerPath = ''; Lock = ''; Kind = ''; StartedBy = @() }
+    try {
+        $owner = Get-WaitOwner $probe
+        if ($owner) {
+            $p = Get-CimInstance Win32_Process -Filter "ProcessId=$($owner.Pid)" -ErrorAction SilentlyContinue
+            $result.OwnerPid = $owner.Pid
+            $result.Lock = $owner.Lock
+            $result.Kind = $owner.Kind
+            $result.OwnerName = "$($p.Name)"
+            $result.OwnerPath = "$($p.ExecutablePath)"
+            $result.StartedBy = @(Find-ProcessStarter $owner.Pid $result.OwnerName $result.OwnerPath)
+        }
+    } catch { Write-Log "Launch check: $($_.Exception.Message)" }
+    foreach ($child in @(Get-CimInstance Win32_Process -Filter "ParentProcessId=$($probe.Id)" -ErrorAction SilentlyContinue)) {
+        Stop-Process -Id $child.ProcessId -Force -ErrorAction SilentlyContinue
+    }
+    try { $probe.Kill() } catch { }
+    $result
+}
+
+function Get-LaunchStuckText($Launch) {
+    $effect = "While this lasts, file windows (browser uploads, Open and Save), 'Run as administrator' and apps that need admin rights do not open."
+    if ($Launch.OwnerPid) {
+        $who = '{0} (PID {1})' -f $Launch.OwnerName, $Launch.OwnerPid
+        $detail = 'A test launch waited {0} s for a {1} named "{2}", held by {3}.' -f $Launch.Seconds, $Launch.Kind, $Launch.Lock, $who
+        if ($Launch.OwnerPath) { $detail += "`nProgram: $($Launch.OwnerPath)" }
+        if ($Launch.StartedBy.Count) { $detail += "`nStarted by: $($Launch.StartedBy -join ', ')" }
+        $advice = 'End {0}: press Ctrl+Alt+Del, open Task Manager, go to Details, right-click it and choose End task.' -f $who
+        if ($Launch.StartedBy.Count) { $advice += " Then stop it starting again: $($Launch.StartedBy -join ', ')." }
+    } else {
+        $detail = "A test launch did not finish within $($Launch.Seconds) s, and the program blocking it could not be identified."
+        $advice = 'Restart Windows. If it happens again, run Diagnose right after signing in.'
+    }
+    [pscustomobject]@{ Title = 'Windows cannot start programs: launches are stuck'; Detail = "$detail`n$effect"; Advice = $advice }
 }
 
 #endregion
@@ -1371,6 +1515,19 @@ function Invoke-Diagnose {
     if (-not $user.IsSelf) { Write-Line "  Note: elevated as a different account; per-user checks look at $($user.Name)." Yellow }
     if ($uptime.TotalDays -ge 7) { Add-Finding Info 'System' "Not restarted for $([int]$uptime.TotalDays) days" -Advice 'Restart now and then to finish updates and release memory.' }
     if (Test-PendingReboot) { Add-Finding Info 'System' 'A restart is pending to finish installing updates' -Advice 'Restart before running Repair.' }
+    $launch = Test-ShellLaunch
+    if ($launch.Hung) {
+        $text = Get-LaunchStuckText $launch
+        Add-Finding Critical 'System' $text.Title $text.Detail $text.Advice
+    } else {
+        Write-Line ('  Program launches respond ({0} s).' -f $launch.Seconds)
+        $pastStuck = @(Get-WatchIncidents | Where-Object { $_.Type -eq 'LaunchStuck' })
+        if ($pastStuck.Count) {
+            Add-Finding Warn 'System' "Program launches were stuck $($pastStuck.Count) time(s) while Watch was recording" `
+                "Latest, $(([datetime]$pastStuck[-1].Time).ToString('yyyy-MM-dd HH:mm')): $($pastStuck[-1].Detail)" `
+                'If it happens again, run Diagnose at that moment: it names the program that blocks launches.'
+        }
+    }
 
     Write-Section 'Disk health'
     Write-Line '  Reading SMART data and the last 30 days of storage events...' DarkGray
@@ -3061,6 +3218,18 @@ if ($needsAdmin -or $needs64 -or $needsSta) {
     }
     # Keep the new elevated window open so the results can be read
     if ($needsAdmin -and $Mode -ne 'Menu' -and $Mode -ne 'Gui' -and -not $Quiet -and -not $PauseAtEnd) { $passArgs += '-PauseAtEnd' }
+    # "Run as administrator" goes through the Windows shell. When program launches are stuck it would hang
+    # without a word, so check first and say what is blocking it.
+    if ($needsAdmin -and $PSCommandPath -and -not $Quiet) {
+        $launch = Test-ShellLaunch -TimeoutSeconds 6
+        if ($launch.Hung) {
+            $text = Get-LaunchStuckText $launch
+            Write-Host $text.Title -ForegroundColor Red
+            Write-Host $text.Detail
+            Write-Host "-> $($text.Advice)" -ForegroundColor Yellow
+            exit 1
+        }
+    }
     try {
         if ($PSCommandPath) {
             $ps = Join-Path $env:windir 'System32\WindowsPowerShell\v1.0\powershell.exe'

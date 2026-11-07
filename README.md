@@ -14,6 +14,7 @@ WinHealthRepair looks at the hardware before it touches anything. It tells you *
 
 | Area | What it looks at |
 |---|---|
+| **Program launches** | Starts a harmless program the way Explorer, file windows and "Run as administrator" do. If that hangs, it names the program holding the lock and what starts it (scheduled task, startup program or service) |
 | **Disk health** | SMART values (reallocated, pending and uncorrectable sectors, CRC/cable errors, wear), Windows' own health status, retried I/O, bad-block, paging and controller errors per disk |
 | **Failing drive vs. bad connection** | Separates "the drive is wearing out" from "data is being corrupted on the cable/port", using CRC counts and whether errors are scattered across the disk or concentrated in one area. It remembers the last readings, so the next run shows whether CRC errors are **still growing** |
 | **Crashes** | Blue screens caused by failed disk reads (`0x7A`, `0x77`, `0xF4`, or any bugcheck with `c0000006`, `c000009c`, `c0000185`, ...), other blue screens, unexpected shutdowns, storage controller resets (event 129) |
@@ -65,6 +66,19 @@ Each Diagnose run ends with a summary and a numbered list of next steps, and sav
    ![Watch tab: background recording, the incidents it caught and the latest readings](docs/images/watch.png)
 
 The pictures were taken with `-SnapshotDir` (see Contributing), which replaces the computer and user name.
+
+## File windows, programs or admin prompts will not open
+
+If browser upload windows never appear, apps that need admin rights do not start, and "Run as administrator" shows no prompt, Windows' program launcher is usually waiting for a lock that another program holds and never releases. The health check (and Watch, every 10 minutes) tests a launch and, when it hangs, follows the wait chain (as Resource Monitor's "Analyze wait chain" does) to the program holding the lock:
+
+```
+[CRITICAL] Windows cannot start programs: launches are stuck
+           A test launch waited 8 s for a lock (mutex) named "\BaseNamedObjects\SyncRootManager", held by Monitor.exe (PID 10784).
+           Started by: scheduled task '\ASC_PerformanceMonitor' (Ready)
+           -> End Monitor.exe (PID 10784): press Ctrl+Alt+Del, open Task Manager, go to Details, right-click it and choose End task.
+```
+
+Ending that program releases the lock at once. Then switch off whatever starts it. Run the script itself without admin rights while launches are stuck and it explains this instead of hanging on the admin prompt.
 
 ## Black screens with the sound still playing
 

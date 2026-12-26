@@ -27,7 +27,8 @@
     -Mode Gui opens a window with the same functions plus a live GPU and power monitor.
 
 .PARAMETER Mode
-    Menu (default), Gui, Diagnose, Clean, Optimize, Startup, Declutter, Watch, Repair or Undo.
+    Menu (default), Gui, Diagnose, Clean, Optimize, Startup, Declutter, Watch, Train, Repair or Undo.
+    Train retrains the anomaly model from Watch's recordings now (Watch also does this on its own).
 
 .PARAMETER Minutes
     Watch: stop after this many minutes (default: run until Ctrl+C or until stopped).
@@ -71,7 +72,7 @@
 #>
 [CmdletBinding()]
 param(
-    [ValidateSet('Menu', 'Gui', 'Diagnose', 'Clean', 'Optimize', 'Startup', 'Declutter', 'Watch', 'Repair', 'Undo')]
+    [ValidateSet('Menu', 'Gui', 'Diagnose', 'Clean', 'Optimize', 'Startup', 'Declutter', 'Watch', 'Train', 'Repair', 'Undo')]
     [string]$Mode = 'Menu',
     [int]$Minutes = 0,
     [switch]$Quiet,
@@ -92,7 +93,7 @@ $EngineSource = {
 
 $ErrorActionPreference = 'Continue'
 $AppName    = 'WinHealthRepair'
-$AppVersion = '1.4.0'
+$AppVersion = '1.5.0'
 $DataDir    = Join-Path $env:ProgramData $AppName
 $LogDir     = Join-Path $DataDir 'logs'
 $StatePath  = Join-Path $DataDir 'state.json'
@@ -856,6 +857,11 @@ function Invoke-Watch {
     $top = ''
     $end = [datetime]::MaxValue
     if ($Minutes -gt 0) { $end = (Get-Date).AddMinutes($Minutes) }
+    # The anomaly model learns this PC's normal readings from earlier recordings
+    $model = $null
+    try { $model = Update-AnomalyModel } catch { Write-Log "Anomaly model: $_" }
+    $unusualRun = 0
+    $anomalyFile = Join-Path $WatchDir 'anomaly.json'
 
     $say = { param([string]$Text, [string]$Color = 'Gray') if (-not $Quiet) { Write-Line $Text $Color } }
     $incident = {
@@ -871,6 +877,8 @@ function Invoke-Watch {
 
     & $say "Watching the graphics card and display every $WatchSeconds seconds." Cyan
     & $say "Log: $logPath" DarkGray
+    if ($model) { & $say "Anomaly model: learned normal from $($model.Info.Samples) readings ($(([datetime]$model.Info.Trained).ToString('yyyy-MM-dd')))." DarkGray }
+    else { & $say "Anomaly model: still learning (needs about 2 hours of Watch recordings)." DarkGray }
     if (-not $smi) { & $say 'No NVIDIA card found: recording CPU, memory, GPU load and display crashes only.' DarkGray }
     if ($Minutes -le 0) { & $say 'Press Ctrl+C to stop.' DarkGray }
     try {
@@ -910,6 +918,25 @@ function Invoke-Watch {
             $recent.Enqueue($line)
             while ($recent.Count -gt 10) { [void]$recent.Dequeue() }
 
+            # Once an hour: train the model as soon as there is enough data, retrain it weekly
+            if ($tick % 1200 -eq 600) {
+                try { $m = Update-AnomalyModel; if ($m) { $model = $m } } catch { Write-Log "Anomaly model: $_" }
+            }
+            if ($model) {
+                $a = Measure-Anomaly $model (ConvertFrom-WatchLine $line)
+                if ($a -and $a.Unusual) { $unusualRun++ } else { $unusualRun = 0 }
+                if ($unusualRun -eq $AnomalyRun) {
+                    $busy = ''
+                    if ($top) { $busy = " Busiest on the graphics card: $top." }
+                    & $incident 'Unusual' ('Unusual behaviour for this PC, for {0} seconds: {1}.{2}' -f ($AnomalyRun * $WatchSeconds), ($a.Top -join '; '), $busy)
+                }
+                if ($a -and ($tick % 10 -eq 0 -or $unusualRun -eq $AnomalyRun)) {
+                    $state = [pscustomobject]@{ Time = (Get-Date).ToString('s'); Score = [math]::Round($a.Score, 4); Threshold = [math]::Round($model.Threshold, 4)
+                        Unusual = ($unusualRun -ge $AnomalyRun); Top = $a.Top; Trained = $model.Info.Trained; Samples = $model.Info.Samples }
+                    try { Set-Content -LiteralPath $anomalyFile -Value ($state | ConvertTo-Json -Compress) -Encoding UTF8 -ErrorAction Stop } catch { }
+                }
+            }
+
             # About every 10 minutes: can Windows still start programs?
             if ($tick % 200 -eq 199) {
                 $launch = Test-ShellLaunch -TimeoutSeconds 10
@@ -936,6 +963,209 @@ function Invoke-Watch {
         $log.Writer.Close()
         $incidents.Writer.Close()
     }
+}
+
+#endregion
+
+#region Anomaly model
+
+# A tiny autoencoder: a neural network that learns to reproduce this PC's normal Watch readings.
+# Readings it cannot reproduce well are unusual. It learns only from this PC's own logs, offline,
+# and only warns: fixes stay with the rule-based tools, which ask first and can be undone.
+$AnomalyFeatures = @(
+    @{ Name = 'GPU power (W)'; Col = 2 }, @{ Name = 'GPU temperature (C)'; Col = 3 }, @{ Name = 'GPU fan (%)'; Col = 4 },
+    @{ Name = 'GPU core clock (MHz)'; Col = 5 }, @{ Name = 'GPU memory clock (MHz)'; Col = 6 }, @{ Name = 'GPU load (%)'; Col = 7 },
+    @{ Name = 'video memory (MB)'; Col = 8 }, @{ Name = 'PCIe link generation'; Col = 9 }, @{ Name = 'CPU (%)'; Col = 10 },
+    @{ Name = 'free RAM (GB)'; Col = 11 }, @{ Name = 'desktop compositor memory (MB)'; Col = 12 })
+$AnomalyMinRows = 2400   # about 2 hours of Watch readings
+$AnomalyRun = 5          # this many unusual readings in a row (15 s) make an incident
+
+$AnomalySource = @'
+using System; using System.Collections.Generic;
+public class WhrAutoencoder {
+  public int N; public int H;
+  public double[] W1; public double[] B1; public double[] W2; public double[] B2;
+  public WhrAutoencoder() { }
+  public WhrAutoencoder(int n, int h, int seed) {
+    N = n; H = h; W1 = new double[h * n]; B1 = new double[h]; W2 = new double[n * h]; B2 = new double[n];
+    var rnd = new Random(seed); double s1 = 1.0 / Math.Sqrt(n), s2 = 1.0 / Math.Sqrt(h);
+    for (int i = 0; i < W1.Length; i++) W1[i] = (rnd.NextDouble() * 2 - 1) * s1;
+    for (int i = 0; i < W2.Length; i++) W2[i] = (rnd.NextDouble() * 2 - 1) * s2;
+  }
+  void Forward(double[] x, double[] hid, double[] y) {
+    for (int j = 0; j < H; j++) { double a = B1[j]; for (int i = 0; i < N; i++) a += W1[j * N + i] * x[i]; hid[j] = Math.Tanh(a); }
+    for (int i = 0; i < N; i++) { double a = B2[i]; for (int j = 0; j < H; j++) a += W2[i * H + j] * hid[j]; y[i] = a; }
+  }
+  // Squared reconstruction error per input
+  public double[] Errors(double[] x) {
+    var hid = new double[H]; var y = new double[N]; Forward(x, hid, y);
+    var e = new double[N]; for (int i = 0; i < N; i++) { double d = y[i] - x[i]; e[i] = d * d; } return e;
+  }
+  public double Score(double[] x) { var e = Errors(x); double s = 0; for (int i = 0; i < N; i++) s += e[i]; return s / N; }
+  public double[] Scores(double[][] data) { var s = new double[data.Length]; for (int k = 0; k < data.Length; k++) s[k] = Score(data[k]); return s; }
+  // Stochastic gradient descent on the mean squared reconstruction error
+  public void Train(double[][] data, int epochs, double rate, int seed) {
+    var rnd = new Random(seed); var hid = new double[H]; var y = new double[N]; var dy = new double[N]; var dh = new double[H];
+    int[] order = new int[data.Length]; for (int k = 0; k < order.Length; k++) order[k] = k;
+    for (int ep = 0; ep < epochs; ep++) {
+      for (int k = order.Length - 1; k > 0; k--) { int r = rnd.Next(k + 1); int t = order[k]; order[k] = order[r]; order[r] = t; }
+      double lr = rate / (1 + ep * 0.1);
+      foreach (int idx in order) {
+        double[] x = data[idx]; Forward(x, hid, y);
+        for (int i = 0; i < N; i++) dy[i] = 2 * (y[i] - x[i]) / N;
+        for (int j = 0; j < H; j++) { double g = 0; for (int i = 0; i < N; i++) g += dy[i] * W2[i * H + j]; dh[j] = g * (1 - hid[j] * hid[j]); }
+        for (int i = 0; i < N; i++) { for (int j = 0; j < H; j++) W2[i * H + j] -= lr * dy[i] * hid[j]; B2[i] -= lr * dy[i]; }
+        for (int j = 0; j < H; j++) { for (int i = 0; i < N; i++) W1[j * N + i] -= lr * dh[j] * x[i]; B1[j] -= lr * dh[j]; }
+      }
+    }
+  }
+  // { count, mean, standard deviation } of one column, ignoring missing values
+  public static double[] ColumnStats(double[][] rows, int col) {
+    double n = 0, sum = 0, sq = 0;
+    foreach (var r in rows) { double v = r[col]; if (double.IsNaN(v)) continue; n++; sum += v; sq += v * v; }
+    if (n == 0) return new double[] { 0, 0, 0 };
+    double mean = sum / n; double variance = sq / n - mean * mean; if (variance < 0) variance = 0;
+    return new double[] { n, mean, Math.Sqrt(variance) };
+  }
+  // Rows with every chosen column present, scaled to standard units and clipped to +-30
+  public static double[][] Normalize(double[][] rows, int[] cols, double[] mean, double[] std) {
+    var list = new List<double[]>();
+    foreach (var r in rows) {
+      var x = new double[cols.Length]; bool ok = true;
+      for (int k = 0; k < cols.Length; k++) { double v = r[cols[k]]; if (double.IsNaN(v)) { ok = false; break; } x[k] = Math.Max(-30, Math.Min(30, (v - mean[k]) / std[k])); }
+      if (ok) list.Add(x);
+    }
+    return list.ToArray();
+  }
+  public static double Percentile(double[] values, double p) {
+    if (values.Length == 0) return 0;
+    var c = (double[])values.Clone(); Array.Sort(c);
+    int i = (int)Math.Ceiling(p / 100.0 * c.Length) - 1;
+    return c[Math.Max(0, Math.Min(c.Length - 1, i))];
+  }
+}
+'@
+
+function Initialize-AnomalyType {
+    if (-not ('WhrAutoencoder' -as [type])) { Add-Type -TypeDefinition $AnomalySource }
+}
+
+function ConvertFrom-WatchLine([string]$Line) {
+    # One Watch CSV line as the model's raw inputs (NaN where a reading is missing)
+    $c = $Line -split ','
+    if ($c.Count -lt 13) { return $null }
+    $row = New-Object 'double[]' $AnomalyFeatures.Count
+    for ($f = 0; $f -lt $AnomalyFeatures.Count; $f++) {
+        $v = ConvertTo-Number $c[$AnomalyFeatures[$f].Col]
+        if ($null -eq $v) { $v = [double]::NaN }
+        $row[$f] = $v
+    }
+    , $row
+}
+
+function Get-WatchRows([string]$Folder = $WatchDir, [int]$Max = 20000) {
+    # The newest Watch readings from the recordings in $Folder
+    $rows = New-Object 'System.Collections.Generic.List[double[]]'
+    foreach ($file in @(Get-ChildItem -LiteralPath $Folder -Filter 'watch-*.csv' -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending)) {
+        foreach ($line in @(Get-Content -LiteralPath $file.FullName -ErrorAction SilentlyContinue)) {
+            if ($line -notmatch '^\d') { continue }
+            $row = ConvertFrom-WatchLine $line
+            if ($row) { $rows.Add($row) }
+        }
+        if ($rows.Count -ge $Max) { break }
+    }
+    , $rows.ToArray()
+}
+
+function Get-AnomalyModel([string]$Folder = $WatchDir) {
+    $path = Join-Path $Folder 'model.json'
+    if (-not (Test-Path -LiteralPath $path)) { return $null }
+    try {
+        $info = Get-Content -LiteralPath $path -Raw | ConvertFrom-Json
+        Initialize-AnomalyType
+        $net = New-Object WhrAutoencoder
+        $net.N = @($info.Columns).Count
+        $net.H = [int]$info.Hidden
+        $net.W1 = [double[]]$info.W1; $net.B1 = [double[]]$info.B1; $net.W2 = [double[]]$info.W2; $net.B2 = [double[]]$info.B2
+        [pscustomobject]@{ Info = $info; Net = $net; Columns = [int[]]$info.Columns; Mean = [double[]]$info.Mean; Std = [double[]]$info.Std
+            Threshold = [double]$info.Threshold; Features = @($info.Features) }
+    } catch { $null }
+}
+
+function Update-AnomalyModel([switch]$Force, [string]$Folder = $WatchDir) {
+    # Trains (or retrains once a week) from this PC's Watch recordings. Returns the model, or $null
+    # while there is not enough data yet.
+    $current = Get-AnomalyModel $Folder
+    if ($current -and -not $Force -and ((Get-Date) - [datetime]$current.Info.Trained).TotalDays -lt 7) { return $current }
+    $rows = Get-WatchRows $Folder
+    if ($rows.Count -lt $AnomalyMinRows) { return $current }
+    Initialize-AnomalyType
+
+    # Inputs present in nearly every reading. A reading that never varies gets a minimum spread,
+    # so a later change still stands out without being counted as infinitely unusual.
+    $cols = @(); $mean = @(); $std = @(); $names = @()
+    for ($f = 0; $f -lt $AnomalyFeatures.Count; $f++) {
+        $s = [WhrAutoencoder]::ColumnStats($rows, $f)
+        if ($s[0] -lt 0.95 * $rows.Count) { continue }
+        $cols += $f
+        $mean += $s[1]
+        $std += [math]::Max([math]::Max($s[2], 0.05 * [math]::Abs($s[1])), 0.1)
+        $names += $AnomalyFeatures[$f].Name
+    }
+    if ($cols.Count -lt 2) { return $current }
+    $data = [WhrAutoencoder]::Normalize($rows, [int[]]$cols, [double[]]$mean, [double[]]$std)
+    if ($data.Count -lt $AnomalyMinRows) { return $current }
+
+    $hidden = [math]::Max(2, [int][math]::Ceiling($cols.Count / 3))
+    # Two passes: the recordings may already contain faults, so the strangest 1% of readings are
+    # dropped after a first pass and the network is trained again on the rest
+    $net = New-Object WhrAutoencoder -ArgumentList $cols.Count, $hidden, 7
+    $net.Train($data, 15, 0.01, 7)
+    $scores = $net.Scores($data)
+    $cut = [WhrAutoencoder]::Percentile($scores, 99)
+    $clean = @(for ($k = 0; $k -lt $data.Count; $k++) { if ($scores[$k] -le $cut) { , $data[$k] } })
+    $net = New-Object WhrAutoencoder -ArgumentList $cols.Count, $hidden, 7
+    $net.Train([double[][]]$clean, 25, 0.01, 7)
+    # The alarm level: what only the most unusual 0.5% of normal readings exceed
+    $threshold = [WhrAutoencoder]::Percentile($net.Scores([double[][]]$clean), 99.5)
+
+    $info = [ordered]@{ Version = 1; Trained = (Get-Date).ToString('s'); Samples = $data.Count; Features = $names; Columns = $cols
+        Mean = $mean; Std = $std; Hidden = $hidden; Threshold = $threshold; W1 = $net.W1; B1 = $net.B1; W2 = $net.W2; B2 = $net.B2 }
+    New-Item -ItemType Directory -Path $Folder -Force | Out-Null
+    ($info | ConvertTo-Json -Depth 4 -Compress) | Set-Content -LiteralPath (Join-Path $Folder 'model.json') -Encoding UTF8
+    Write-Log "Anomaly model trained on $($data.Count) readings: $($names -join ', ')"
+    Get-AnomalyModel $Folder
+}
+
+function Measure-Anomaly($Model, [double[]]$Row) {
+    # How unusual one reading is for this PC, and the inputs that stand out the most
+    if (-not $Row) { return $null }
+    $x = New-Object 'double[]' $Model.Columns.Count
+    for ($k = 0; $k -lt $x.Count; $k++) {
+        $v = $Row[$Model.Columns[$k]]
+        if ([double]::IsNaN($v)) { return $null }
+        $x[$k] = [math]::Max(-30, [math]::Min(30, ($v - $Model.Mean[$k]) / $Model.Std[$k]))
+    }
+    $errors = $Model.Net.Errors($x)
+    $score = ($errors | Measure-Object -Average).Average
+    $top = @(0..($x.Count - 1) | Sort-Object { $errors[$_] } -Descending | Select-Object -First 3 | ForEach-Object {
+        '{0} {1:N1} (normal about {2:N1})' -f $Model.Features[$_], $Row[$Model.Columns[$_]], $Model.Mean[$_] })
+    [pscustomobject]@{ Score = $score; Unusual = ($score -gt $Model.Threshold); Top = $top }
+}
+
+function Invoke-Train {
+    Write-Section 'Train the anomaly model'
+    $rows = Get-WatchRows
+    Write-Line "  Watch readings found: $($rows.Count) (needs $AnomalyMinRows, about 2 hours of Watch)."
+    $model = Update-AnomalyModel -Force
+    if (-not $model -or ((Get-Date) - [datetime]$model.Info.Trained).TotalMinutes -gt 1) {
+        Write-Line '  Not enough data to train yet. Run Watch longer (Watch tab or -Mode Watch) and try again.' Yellow
+        return
+    }
+    Write-Line "  Trained on $($model.Info.Samples) readings." Green
+    Write-Line "  Inputs: $($model.Features -join ', ')."
+    Write-Line ('  Network: {0} inputs, {1} hidden, {0} outputs; alarm level {2:N3} (the 99.5th percentile of normal).' -f $model.Columns.Count, $model.Info.Hidden, $model.Threshold)
+    Write-Line "  Saved: $(Join-Path $WatchDir 'model.json')"
 }
 
 #endregion
@@ -1609,6 +1839,20 @@ function Invoke-Diagnose {
     }
     $displayTrouble = [bool]($gpuLosses.Count -or $desktopCrashes.Count -or $driverResets.Count)
     if (-not $displayTrouble) { Add-Finding OK 'Display' 'No graphics card dropouts, desktop crashes or driver resets recorded' }
+
+    Write-Section 'Unusual behaviour (learned from this PC)'
+    $model = Get-AnomalyModel
+    if (-not $model) {
+        Add-Finding Info 'Learned' 'The anomaly model has not learned this PC yet' -Advice "Run Watch for about 2 hours (Watch tab, or -Mode Watch). It learns this PC's normal readings and then warns about unusual ones."
+    } else {
+        Write-Line ('  Learned normal from {0} readings on {1}: {2}.' -f $model.Info.Samples, ([datetime]$model.Info.Trained).ToString('yyyy-MM-dd'), ($model.Features -join ', '))
+        $unusual = @(Get-WatchIncidents | Where-Object { $_.Type -eq 'Unusual' })
+        if ($unusual.Count) {
+            Add-Finding Warn 'Learned' "Watch saw unusual behaviour $($unusual.Count) time(s) in the last 30 days" `
+                "Latest, $(([datetime]$unusual[-1].Time).ToString('yyyy-MM-dd HH:mm')): $($unusual[-1].Detail)" `
+                'The readings named first moved furthest from normal. High temperature or fan: clean the dust and check the case fans. Power or clocks stuck high at idle: see the GPU and power tab. Free RAM falling or desktop memory growing: a program is leaking memory; restart it. A new game or heavy work also looks unusual at first: if so, it is harmless.'
+        } else { Add-Finding OK 'Learned' 'Nothing unusual recorded by Watch in the last 30 days' }
+    }
 
     Write-Section 'File system and free space'
     foreach ($v in @(Get-Volume -ErrorAction SilentlyContinue | Where-Object { $_.DriveLetter -and $_.DriveType -eq 'Fixed' -and $_.Size -gt 1GB } | Sort-Object DriveLetter)) {
@@ -2590,6 +2834,7 @@ function Show-Gui {
             <StackPanel>
               <TextBlock x:Name="WatchState" Text="Not watching" Style="{StaticResource CardTitle}"/>
               <TextBlock x:Name="WatchInfo" Style="{StaticResource Hint}" Margin="0,4,0,0"/>
+              <TextBlock x:Name="WatchModel" FontWeight="SemiBold" TextWrapping="Wrap" Margin="0,8,0,0"/>
             </StackPanel>
           </Border>
           <Border DockPanel.Dock="Top" Style="{StaticResource Card}" Margin="0,0,0,10">
@@ -2865,6 +3110,24 @@ function Show-Gui {
         }
         $ui.WatchInfo.Text = "Records the graphics card, CPU and memory every $WatchSeconds seconds, straight to disk, so the last seconds before a black screen or freeze survive a forced restart. It flags the graphics card dropping out, desktop and driver crashes, hardware errors and overheating. It keeps running when this window is closed; Stop ends it." +
             "`nLogs: $WatchDir"
+
+        # The anomaly model: still learning, normal, or unusual right now
+        $modelFile = Join-Path $WatchDir 'model.json'
+        $live = $null
+        try { $live = Get-Content -LiteralPath (Join-Path $WatchDir 'anomaly.json') -Raw -ErrorAction Stop | ConvertFrom-Json } catch { }
+        if (-not (Test-Path -LiteralPath $modelFile)) {
+            $ui.WatchModel.Text = 'Anomaly model: still learning what is normal for this PC (needs about 2 hours of Watch).'
+            $ui.WatchModel.Foreground = $brush.ConvertFromString('#6B7280')
+        } elseif ($status.Running -and $live -and ((Get-Date) - [datetime]$live.Time).TotalMinutes -lt 2 -and $live.Unusual) {
+            $ui.WatchModel.Text = 'Anomaly model: UNUSUAL right now - ' + (@($live.Top) -join '; ')
+            $ui.WatchModel.Foreground = $brush.ConvertFromString('#B91C1C')
+        } else {
+            $when = ''
+            try { $when = ' on ' + ([datetime]((Get-Content -LiteralPath $modelFile -Raw | ConvertFrom-Json).Trained)).ToString('yyyy-MM-dd') } catch { }
+            $ui.WatchModel.Text = "Anomaly model: learned normal$when. Readings look normal."
+            if (-not $status.Running) { $ui.WatchModel.Text = "Anomaly model: learned normal$when. Start Watch to compare readings with it." }
+            $ui.WatchModel.Foreground = $brush.ConvertFromString('#047857')
+        }
         $ui.BtnWatchStart.IsEnabled = -not $status.Running
         $ui.BtnWatchStop.IsEnabled = $status.Running
         $S.WatchSyncing = $true
@@ -3275,6 +3538,7 @@ try {
         'Startup'  { Invoke-Startup }
         'Declutter' { Invoke-Declutter }
         'Watch'    { Invoke-Watch }
+        'Train'    { Invoke-Train }
         'Repair'   { Invoke-Repair }
         'Undo'     { Invoke-Undo }
     }

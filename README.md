@@ -1,6 +1,6 @@
 # <img src="docs/images/icon.png" width="44" align="top" alt=""> WinHealthRepair
 
-**Diagnose first, repair safely.** A free, open-source health check and repair tool for Windows 10 and 11, with background declutter and a live GPU and power monitor. Use it as a window, from the command line, or as a single PowerShell script you can read end to end.
+**Diagnose first, repair safely.** A free, open-source health check and repair tool for Windows 10 and 11, with background declutter, a live GPU and power monitor, and a tiny neural network that learns what is normal for your PC and warns when something is not. Use it as a window, from the command line, or as a single PowerShell script you can read end to end.
 
 ![The health check: disk, crash, space, performance and power findings with numbered next steps](docs/images/health-check.png)
 
@@ -25,6 +25,7 @@ WinHealthRepair looks at the hardware before it touches anything. It tells you *
 | **Background load** | Startup programs, "PC optimizer" utilities, several cloud-sync apps at once, third-party Explorer add-ons |
 | **Settings** | TRIM, the weekly drive optimization task, SATA link power saving while resets are happening, hard-disk spin-down |
 | **Graphics and display** | Times the graphics card dropped out (recorded by Watch), Windows desktop (`dwm.exe`) crash storms, graphics driver resets (event 4101) |
+| **Unusual behaviour** | What a small neural network, trained only on this PC's own Watch recordings, flagged as unusual for this PC, and which readings stood out (see [The anomaly model](#the-anomaly-model)) |
 | **Power use** | Whether the graphics card drops to its idle power state (NVIDIA: power draw, P-state, clocks), PCI Express link power saving (a warning when the display has had problems), and the screen-off and sleep times. Sleep is reported as a fact, never pushed: whether a PC sleeps is its owner's choice |
 
 Each Diagnose run ends with a summary and a numbered list of next steps, and saves a text report to your Desktop.
@@ -40,7 +41,7 @@ Each Diagnose run ends with a summary and a numbered list of next steps, and sav
 | **Startup** | Every startup program with a tick box; untick and apply. Windows Security cannot be switched off |
 | **Declutter** | What runs without a window right now, and the background extras that are safe to switch off, each with what it does and what you give up |
 | **GPU and power** | Live power draw, power state, load, temperature, clocks and video memory; 5-minute charts; which programs use the GPU right now; an idle check that tells you whether the card is wasting power; a yearly cost estimate from your hours and electricity price; the PC's screen-off and sleep settings |
-| **Watch** | Starts and stops background recording, optionally at every sign-in, and lists the incidents it caught with the latest readings |
+| **Watch** | Starts and stops background recording, optionally at every sign-in, and lists the incidents it caught with the latest readings. Shows whether the anomaly model is still learning, sees normal readings, or sees something unusual right now |
 
 ### How to use it
 
@@ -92,6 +93,41 @@ If the screens go black while sound keeps playing, Caps Lock still lights up and
 The GPU monitor reads NVIDIA cards through `nvidia-smi`, which is installed with the NVIDIA driver. For AMD and Intel graphics it shows load and the programs using the GPU (from Windows' own GPU counters, the same ones Task Manager uses), but not power draw. It runs only while the GPU tab is in use and costs about one short `nvidia-smi` call every 2 seconds.
 
 **When is a graphics card wasting power?** At idle it should sit in its lowest power state (P8 on NVIDIA desktop cards) with the memory clock at minimum. Desktop cards then typically draw about 10-30 W, a little more with several screens. If it stays in P0-P2 or keeps the memory clock at maximum while nothing runs, the usual causes are monitors with different refresh rates or resolutions, *Power management mode: Prefer maximum performance* in the NVIDIA Control Panel, or a program keeping the card awake; the tab lists those programs.
+
+## The anomaly model
+
+Watch's fixed rules catch known faults: the card dropping out, overheating past 85 C, driver crashes. Some problems build up slowly or look different on every PC: a fan working harder than it used to, a card stuck at full power while idle, a memory leak eating free RAM. For those, Watch also uses a small neural network that learns what is **normal for this PC** and warns when readings move away from it.
+
+- It **only warns and suggests.** It never changes anything. The fixes stay in Clean, Optimize, Declutter and Repair, which show their plan, ask first and can be undone.
+- It **learns only from this PC**, offline. Nothing is downloaded or sent anywhere, and there is no pre-trained model.
+- It is **tiny**: about 100 numbers, saved as a 3 KB JSON file. Training takes 10 to 40 seconds on the CPU once a week; checking a reading takes microseconds.
+
+### How training works
+
+The model is an **autoencoder**: a network that has to squeeze each reading through a narrow middle layer and rebuild it on the other side. It can only learn to do that well for the kind of readings it has seen many times. A reading it rebuilds badly is one it has not seen before, which makes it unusual.
+
+1. **Data.** Every Watch reading (every 3 seconds) has 11 inputs: GPU power, temperature, fan, core clock, memory clock, load, video memory and PCI Express link generation; CPU use; free RAM; and the memory of Windows' desktop compositor (`dwm.exe`). Inputs that are missing on a PC (for example, no NVIDIA card) are left out automatically.
+2. **When.** Watch trains the model on its own as soon as it has about **2 hours** of recordings (2,400 readings), and trains it again **once a week** from the newest recordings (up to 20,000 readings, about 17 hours). Run `-Mode Train` to train it now.
+3. **Scaling.** Each input is converted to standard units (how many typical deviations it is from its average on this PC), so watts, MHz and GB weigh the same.
+4. **Network.** 11 inputs, 4 hidden units (`tanh`), 11 outputs, trained by stochastic gradient descent on the squared rebuild error. It is written in C# inside the script and compiled by Windows when the tool runs.
+5. **Two passes.** The recordings may already contain faults, so after a first pass the strangest 1% of readings are dropped and the network is trained again on the rest.
+6. **Alarm level.** The rebuild error that only the most unusual 0.5% of normal readings exceed (the 99.5th percentile). Each PC gets its own level.
+7. **Watching.** Every new reading is scored. When **5 readings in a row** (15 seconds) are over the alarm level, Watch records an `Unusual` incident. The incident names the three readings that moved furthest from normal and the programs busiest on the graphics card. A single spike is ignored.
+
+The health check lists these incidents with advice, and the Watch tab shows the live state.
+
+**It learns from what it sees.** If Watch has only seen the PC idle or playing video, the first gaming session looks unusual: the incident then names the game as the busiest program. After a few hours of Watch while gaming, run `-Mode Train` (or wait for the weekly retrain) and gaming becomes part of normal.
+
+Tested on real recordings from a PC with a failing graphics link (3,685 readings for training, 593 unseen readings for checking): **no false alarms** on the unseen normal readings, a single 3-second CPU spike ignored. Each simulated fault was flagged as one incident: the card stuck at 180 W while idle, overheating with the fan at maximum, and a memory leak.
+
+### How to train it
+
+```powershell
+.\WinHealthRepair.ps1 -Mode Watch -Minutes 120   # record at least 2 hours (or use the Watch tab)
+.\WinHealthRepair.ps1 -Mode Train                # train now and show the inputs and alarm level
+```
+
+To start over, delete `%ProgramData%\WinHealthRepair\watch\model.json`; Watch trains a new one from the recordings it has. To teach it new normal behaviour, record Watch while doing it and run `-Mode Train`.
 
 ## What it can fix
 
@@ -156,6 +192,7 @@ It asks for administrator rights by itself.
 .\WinHealthRepair.ps1 -Mode Undo
 .\WinHealthRepair.ps1 -Mode Watch              # record the graphics card and display; Ctrl+C to stop
 .\WinHealthRepair.ps1 -Mode Watch -Minutes 30  # ... for 30 minutes
+.\WinHealthRepair.ps1 -Mode Train              # train the anomaly model from Watch's recordings now
 ```
 
 `WinHealthRepair-Console.exe` takes the same options, e.g. `WinHealthRepair-Console.exe -Mode Diagnose`. `WinHealthRepair.exe` always opens the window.
@@ -191,7 +228,7 @@ SMART is read through Windows, which works for most SATA drives. Drives behind U
 |---|---|
 | `%ProgramData%\WinHealthRepair\state.json` | Undo history and SMART readings for comparison |
 | `%ProgramData%\WinHealthRepair\logs\` | One log per run |
-| `%ProgramData%\WinHealthRepair\watch\` | Watch recordings (`watch-*.csv`, the newest 10 are kept) and `incidents.jsonl` |
+| `%ProgramData%\WinHealthRepair\watch\` | Watch recordings (`watch-*.csv`, the newest 10 are kept), `incidents.jsonl`, the anomaly model `model.json` and its latest score `anomaly.json` |
 | Your Desktop | `WinHealthRepair-Report-<date>.txt` after each Diagnose |
 
 ## Requirements
@@ -204,13 +241,29 @@ Windows 7 and 8.1 are not supported; they lack the storage cmdlets the disk chec
 
 The tool works on any Windows display language. It never parses translated text; it reads event fields, exit codes, WMI data and power-setting GUIDs instead.
 
-## Building the .exe files
+## How to build
+
+You need Windows 10 or 11 with Windows PowerShell 5.1. Nothing else: the script runs as it is, and the anomaly model's C# code is compiled by Windows (`Add-Type`) the first time Watch or Train uses it.
 
 ```powershell
-.\build\Build-Exe.ps1
+git clone https://github.com/irtiq7/WinHealthRepair.git
+cd WinHealthRepair
+Unblock-File .\src\WinHealthRepair.ps1, .\build\*.ps1
+
+# Run from source
+powershell -ExecutionPolicy Bypass -File .\src\WinHealthRepair.ps1 -Mode Gui
+
+# Check the code the way the release workflow does
+Install-Module PSScriptAnalyzer -Scope CurrentUser
+Invoke-ScriptAnalyzer -Path src -Severity Error
+
+# Build the .exe files
+powershell -ExecutionPolicy Bypass -File .\build\Build-Exe.ps1
 ```
 
-This installs the `ps2exe` module for the current user if needed and writes to `dist\`:
+### The .exe files
+
+`Build-Exe.ps1` installs the `ps2exe` module for the current user if needed and writes to `dist\`:
 
 - `WinHealthRepair.exe`: the window. Built from the same script with the default mode switched to the window and no console.
 - `WinHealthRepair-Console.exe`: the text menu and command line.
@@ -248,6 +301,7 @@ Issues and pull requests are welcome. A few rules keep the tool safe:
 - **Windows PowerShell 5.1 compatible and ASCII-only** source, so it runs on a stock Windows install.
 - **The window must not block.** Long work goes through `Start-EngineTask`; questions from the engine go through `Confirm-Step` / `Confirm-Typed`, which already know how to ask the window.
 - To check the window without clicking through it, run `.\src\WinHealthRepair.ps1 -Mode Gui -SnapshotDir .\snaps`. It runs a quick check and a clean preview, saves a picture of each tab and closes. (The pictures show the computer and user name.)
+- **The anomaly model only warns.** Its code is in the *Anomaly model* region (`WhrAutoencoder`, `Update-AnomalyModel`, `Measure-Anomaly`). A new input goes into `$AnomalyFeatures` with its Watch CSV column. Test a change on real recordings with simulated faults (a few rows edited to show the fault), and on unseen normal recordings, which must stay free of false alarms.
 - Run `Invoke-ScriptAnalyzer -Path src -Severity Error` before opening a pull request.
 
 ## Disclaimer
